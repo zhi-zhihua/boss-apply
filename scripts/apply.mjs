@@ -179,40 +179,70 @@ async function assertNoSecurityCheck(send) {
   }
 }
 
+// 更宽松的输入框定位：兼容 BOSS 改版后不同聊天框结构。
+const FIND_INPUT_LOOSE = `(() => {
+  const sels = ['div.chat-input[contenteditable="true"]','.chat-input[contenteditable]',
+    '[contenteditable="true"]','textarea[class*="chat"]','[class*="chat-input"] [contenteditable]'];
+  for (const s of sels) {
+    const el = document.querySelector(s);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 4 || r.height <= 0) continue;
+    return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) };
+  }
+  return null;
+})()`;
+
 async function locateChatInput(send, job) {
-  let input = await evaluate(send, FIND_INPUT);
+  let input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
   if (input) return input;
 
-  // 点「立即沟通」后通常已跳入该岗位的聊天页；此处再兜底进一次消息页。
+  // 点「立即沟通」后若未直接跳聊天页，进消息页定位会话。
   log('未找到聊天输入框，进入消息页定位该岗位会话');
   await gotoPage(send, CHAT_URL);
   await sleep(rand(1000, 1800));
   await assertNoSecurityCheck(send);
-  input = await evaluate(send, FIND_INPUT);
+  input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
   if (input) return input;
 
-  // 不盲点第一个会话——那会把自我介绍发错对象。
-  // 只在会话列表里能按公司名/岗位名匹配到目标会话时才点开。
   const company = String(job?.company || '').trim();
   const jobName = String(job?.jobName || '').trim();
+  // 会话定位策略（按可靠性排序）：
+  //  1) 公司名/岗位名匹配；
+  //  2) 会话时间是刚刚（HH:MM 等于当前时间）的最新会话——即刚点「立即沟通」建立的会话。
   const conversation = await evaluate(send, `(() => {
     const company = ${JSON.stringify(company)};
     const jobName = ${JSON.stringify(jobName)};
+    const now = new Date();
+    const hhmm = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0');
     const items = Array.from(document.querySelectorAll('.friend-content, [class*="friend-item"], [class*="chat-item"]'));
-    for (const el of items) {
-      const t = (el.innerText || el.textContent || '');
+    const valid = items.filter(el => {
       const r = el.getBoundingClientRect();
-      if (!r || r.width < 40 || r.left > 320) continue;
+      return r && r.width >= 40 && r.left <= 320 && r.top < window.innerHeight;
+    });
+    // 1) 名称匹配
+    for (const el of valid) {
+      const t = (el.innerText || el.textContent || '');
       if ((company && t.includes(company)) || (jobName && t.includes(jobName))) {
-        return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) };
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2), via:'name' };
+      }
+    }
+    // 2) 时间等于当前分钟的最新会话（刚建立的沟通）
+    for (const el of valid) {
+      const t = (el.innerText || '');
+      if (t.slice(0,5).includes(hhmm)) {
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2), via:'fresh' };
       }
     }
     return null;
   })()`);
-  if (!conversation) throw new Error('消息页找不到匹配该公司/岗位的会话，为避免发错对象已跳过（可人工发起沟通）');
+  if (!conversation) throw new Error('消息页找不到匹配该公司/岗位或刚建立的会话，为避免发错对象已跳过');
+  log(`  定位会话 via=${conversation.via}`);
   await clickAt(send, conversation.x, conversation.y);
-  await sleep(rand(1000, 1800));
-  input = await evaluate(send, FIND_INPUT);
+  await sleep(rand(1200, 2000));
+  input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
   if (!input) throw new Error('打开目标会话后仍未找到聊天输入框');
   return input;
 }
@@ -277,12 +307,12 @@ async function main() {
           if (!button) {
             status = 'no-button';
             note = '未找到“立即沟通”或“继续沟通”按钮';
-          } else if (button.text === '继续沟通') {
-            status = 'already';
-            note = '该岗位已经沟通过，不重复发送';
           } else {
+            // “继续沟通”说明之前点过（可能只发了默认招呼、没发定制文案），
+            // 台账没记 greeted 就继续补发定制自我介绍。
+            if (button.text === '继续沟通') log('  检测到“继续沟通”（此前已发起，补发定制文案）');
             copy = buildMessage(job, profile);
-            log(`  将点击“立即沟通” (${Math.round(button.x)}, ${Math.round(button.y)})；招呼 ${Array.from(copy.greeting).length} 字，自我介绍 ${Array.from(copy.introduction).length} 字，匹配经历 ${copy.matchedCount} 条`);
+            log(`  将点击“${button.text}” (${Math.round(button.x)}, ${Math.round(button.y)})；招呼 ${Array.from(copy.greeting).length} 字，自我介绍 ${Array.from(copy.introduction).length} 字，匹配经历 ${copy.matchedCount} 条`);
             if (options.dry) {
               status = 'dry';
               log(`  [演练] 不点击、不输入、不发送；完整文案共 ${Array.from(copy.message).length} 字`);
