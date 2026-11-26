@@ -1,0 +1,8 @@
+# 个人隐私与本地数据——不上传
+assets/profile.json
+*.local.json
+.DS_Store
+Thumbs.db
+node_modules/
+out/
+*.log

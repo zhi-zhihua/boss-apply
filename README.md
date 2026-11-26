@@ -1,0 +1,129 @@
+# boss-apply · BOSS直聘自动投递 Skill
+
+> 驱动本机 Edge，按城市搜索岗位 → base 地点双重确认 → 自动打招呼 → **按 JD 逐岗生成定制自我介绍** → 对方回复后自动发送附件简历。
+> 零第三方依赖，只用 Node 内置模块 + CDP（Chrome DevTools Protocol）。
+
+## 它能做什么
+
+| 能力 | 说明 |
+|---|---|
+| 🔍 按城市搜岗 | 默认长沙 / 深圳 / 广州，可改；按关键词搜索并翻页 |
+| 📍 base 地点双重确认 | 搜索限定城市 + 详情页「工作地址」二次核对，不在目标城市直接剔除 |
+| 👋 自动打招呼 | 点「立即沟通」，发一条简短招呼 |
+| ✍️ 按 JD 定制自我介绍 | **每个岗位的自我介绍都不同**——agent 读 JD 后从你的真实经历里挑最贴合的点写，不是固定模板拼接 |
+| 📎 回复后发简历 | 监测到 HR 回复后，自动把简历 PDF 作为附件发过去 |
+| 🛡️ 反爬保护 | 只用安全 CDP 域、拟人真实坐标点击、串行节奏、命中安全校验立即人工接管 |
+| 📒 投递台账 | 已投/已发简历去重，跨批次不重复 |
+
+## 工作原理
+
+不依赖 Playwright / Puppeteer / 任何 npm 包，也不走 MCP browser 桥（会被 BOSS 反爬识别并清空页面）。
+直接对本机已运行的 Edge 用 CDP，且**只用 Page / Runtime / Input / DOM 四个域**：
+
+- 点击：`Input.dispatchMouseEvent` 真实坐标点击（发送按钮 `el.click()` 不触发）
+- 输入：`Input.insertText`（contenteditable 下 `dispatchKeyEvent{char}` 无效）
+- 发送：Enter；换行 Ctrl+Enter
+- 附件：`DOM.setFileInputFiles` 直接设置文件路径，无需系统对话框
+
+## 目录结构
+
+```
+boss-apply/
+├── SKILL.md                 # 给 agent 的编排文档（反爬红线 + 使用流程）
+├── README.md                # 本文件
+├── scripts/
+│   ├── cdp.mjs              # CDP 底座：连接 / 拟人点击 / insertText / 附件上传 / 登录预检 / 安全校验
+│   ├── search.mjs           # 三城搜索 + base 双重确认 + 详情提取
+│   ├── apply.mjs            # 打招呼 + 发自我介绍 + 发送验证 + 台账
+│   └── reply.mjs            # 回复监测 + 发附件简历
+├── assets/
+│   ├── profile.example.json # 画像模板（真实 profile 含隐私，不上传）
+│   └── city_codes.json      # 城市代码（长沙101250100/深圳101280600/广州101280100）
+└── references/
+    ├── contract.md          # 脚本间接口契约
+    └── pitfalls.md          # 实战踩坑记录
+```
+
+个人数据与代码分离，存放在 `~/.boss-apply/`（`profile.json`、`ledger.json`、`out/`），升级 skill 不会被抹掉。
+
+## 环境要求
+
+- Windows + 本机 Microsoft Edge
+- Node ≥ 22（用内置 `fetch` / `WebSocket`）
+- BOSS直聘账号在带调试端口的 Edge 里登录过
+
+## 首次准备（只做一次）
+
+### 1. 启动带调试端口的 Edge（带登录态）
+
+日常 Edge 在运行时，不能对同一 profile 再开调试端口，需先完全退出再用原 profile 启动：
+
+```powershell
+Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" `
+  --remote-debugging-port=9222 `
+  --user-data-dir="$env:LOCALAPPDATA\Microsoft\Edge\User Data"
+```
+
+> ⚠️ 这会关掉你开着的 Edge。也可以用独立 profile 登录一次 BOSS，不影响日常浏览器。
+
+### 2. 建画像
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.boss-apply\out" | Out-Null
+Copy-Item assets/profile.example.json "$env:USERPROFILE\.boss-apply\profile.json"
+```
+
+编辑 `~/.boss-apply/profile.json`：填你的姓名、教育背景、实习经历 highlights、技能证书、`resumePath`（简历 PDF 绝对路径）、目标城市。
+
+## 使用流程
+
+### 第 1 步：搜索 + base 确认（只读，不发消息）
+
+```powershell
+node scripts/search.mjs "质量实习生" --city 长沙 --limit 6 --pages 1
+node scripts/search.mjs "供应链"   --city 深圳 --limit 10
+# 不带 --city 则遍历 profile.cities 全部城市
+```
+
+产出 `~/.boss-apply/out/<城市>-<关键词>.json`，含岗位/公司/薪资/工作地址/JD。**先把结果给用户看，确认投哪些。**
+
+### 第 1.5 步：按 JD 逐岗写自我介绍（关键）
+
+agent 逐岗读 `jd` 字段，从 profile 的真实经历里挑最贴合该岗位的点，写一段 ≤200 字的定制自我介绍，填进该岗的 `introduction` 字段。
+
+> 质控岗突出实验室质控、供应链岗突出采购/标书、供应商岗突出文审+base+能出差——**每岗不同**。只用真实经历，不编造。
+
+### 第 2 步：打招呼 + 发自我介绍
+
+```powershell
+node scripts/apply.mjs --input ~/.boss-apply/out/长沙-质量实习生.json --limit 6
+# --dry 先演练不真实发；--start N 断点续跑
+```
+
+> ⚠️ 点「立即沟通」会先自动发一条 BOSS 默认招呼（**撤不回**），再发定制自我介绍。首次前告知用户。
+
+### 第 3 步：回复监测 + 发附件简历
+
+```powershell
+node scripts/reply.mjs --once            # 跑一轮
+node scripts/reply.mjs --interval 60     # 每 60s 轮询
+```
+
+检测 HR 回复 → `DOM.setFileInputFiles` 发简历 → 验证右侧出现附件才标 `resume_sent`（不误标、可重试）。
+
+## 安全边界（务必遵守）
+
+- **串行**，每岗间隔 8–14s，单批 ≤ 20 个，**不并发、不连投、不刷量**
+- 命中 `/security-check`、滑块、账号异常 → **立即停止，人工接管**，绝不自动绕过
+- 不可逆操作（发消息、发简历）前先小批量验证；首次投递前明确告知用户默认招呼语不可撤回
+- 自动投递有**账号风控/封号风险**，请克制使用，遵守 BOSS直聘用户协议
+
+## 给 agent 的协作规则
+
+- **不编造经历**：自我介绍只用 profile 里的真实经历，JD 不相关就走通用介绍
+- **选择器失效**：BOSS 改版频繁，优先按文本定位，类名不可靠；新情况追加到 `references/pitfalls.md`
+
+## 许可与免责
+
+仅供学习交流与个人求职辅助。使用产生的账号风险由使用者自行承担。

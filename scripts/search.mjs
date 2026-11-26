@@ -1,0 +1,383 @@
+import { connectCDP, evaluate, gotoPage, checkLogin, sleep, rand } from './cdp.mjs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// BOSS直聘搜索脚本：只读取 DOM，不主动点击或提交任何内容。
+// 反爬原则：沿用登录中的 Edge，不启用 Debugger，不做自动滑块验证。
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ASSETS_DIR = path.resolve(__dirname, '..', 'assets');
+const OUT_DIR = path.join(homedir(), '.boss-apply', 'out');
+const DATA_DIR = path.join(homedir(), '.boss-apply');
+
+// 个人画像优先读数据目录（用户可改），不存在再回退代码目录模板。
+async function readProfile() {
+  const dataProfile = path.join(DATA_DIR, 'profile.json');
+  const file = existsSync(dataProfile) ? dataProfile : path.join(ASSETS_DIR, 'profile.json');
+  return JSON.parse(await readFile(file, 'utf8'));
+}
+const SECURITY_PATH = /\/(?:security-check|verify-slider)(?:[/?#]|$)/;
+
+// 将浏览器端 DOM 抓取逻辑转成字符串，保持 evaluate 的 returnByValue 用法。
+const browserFunction = (fn, ...args) => `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg)).join(',')})`;
+
+// 浏览器端：等待正文出现，或识别出安全校验后提前返回。
+const waitForBodyText = async ({ minLen, timeoutMs }) => {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const href = window.location.href;
+    if (/\/(?:security-check|verify-slider)(?:[/?#]|$)/.test(href)) {
+      return { href, security: true, len: 0, text: '' };
+    }
+    const text = (document.body && document.body.innerText) || '';
+    if (text.length >= minLen) return { href, security: false, len: text.length, text };
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  const text = (document.body && document.body.innerText) || '';
+  return { href: window.location.href, security: false, len: text.length, text };
+};
+
+// 浏览器端：抓搜索列表。优先使用契约类名，类名变化时按链接、薪资文本兜底。
+const scrapeCards = (city) => {
+  const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
+  const firstText = (root, selectors) => {
+    for (const selector of selectors) {
+      const node = root.querySelector(selector);
+      const text = normalize(node && node.textContent);
+      if (text) return text;
+    }
+    return '';
+  };
+  const pickText = (root, selectors, pattern, reject) => {
+    const named = firstText(root, selectors);
+    if (named && (!pattern || pattern.test(named)) && (!reject || !reject.test(named))) return named;
+    // 类名不可靠时按可见文本特征定位，避免把公司名、标签误当成薪资。
+    const nodes = [...root.querySelectorAll('span,div,p')];
+    for (const node of nodes) {
+      const text = normalize(node.textContent);
+      if (!text || text.length > 100 || !pattern || !pattern.test(text)) continue;
+      if (reject && reject.test(text)) continue;
+      if ([...node.children].some((child) => pattern.test(normalize(child.textContent)))) continue;
+      return text;
+    }
+    return '';
+  };
+
+  let cards = [...document.querySelectorAll('li.job-card-box')];
+  if (!cards.length) cards = [...document.querySelectorAll('.job-card-wrapper, .job-card-container')];
+  // 兜底：从职位详情链接向上找最近的列表卡片；若 BOSS 去掉 li，则保留链接容器。
+  if (!cards.length) {
+    cards = [...document.querySelectorAll('a[href*="/job_detail/"]')].map((link) =>
+      link.closest('li') || link.closest('[class*="job-card"]') || link.parentElement || link,
+    );
+  }
+  cards = [...new Set(cards)];
+  const items = [];
+  for (const card of cards) {
+    const link = card.matches('a[href*="/job_detail/"]')
+      ? card
+      : card.querySelector('a[href*="/job_detail/"]');
+    if (!link) continue;
+    const href = link.href || link.getAttribute('href') || '';
+    const match = href.match(/\/job_detail\/([A-Za-z0-9]+)\.html/);
+    if (!match) continue;
+    const jobId = match[1];
+    let jobName = firstText(card, ['.job-name', '.job-title', '[class*="job-name"]']);
+    if (!jobName) {
+      jobName = normalize(link.getAttribute('aria-label') || link.getAttribute('title') || link.textContent);
+      // 链接文字可能包含城市、薪资；优先取第一行作为职位名。
+      jobName = jobName.split('\n')[0].trim();
+    }
+    const company = firstText(card, ['.boss-name', '.company-name', '[class*="company-name"]', '[class*="boss-name"]'])
+      || pickText(card, [], /.+/, /(?:\d|K|k|薪|经验|学历)/);
+    const salaryDesc = pickText(
+      card,
+      ['.salary', '.job-salary', '[class*="salary"]'],
+      /(?:\d+(?:\.\d+)?\s*[KkＫｋ]|\d+\s*元\s*\/\s*(?:月|天|时)|薪资面议)/,
+    );
+    const spans = [...card.querySelectorAll('span')].map((node) => normalize(node.textContent)).filter(Boolean);
+    let location = firstText(card, ['.company-location', '.job-area', '.job-location', '[class*="job-area"]']);
+    if (!location.includes(city)) {
+      // 工作区域通常只含“城市·区域”，按当前城市名做文本兜底。
+      location = spans.find((text) => text.includes(city) && text.length < 60) || location;
+    }
+    // 无效卡片不进入后续统计、城市过滤和详情阶段。
+    if (jobName) items.push({ jobId, jobName, company, location, salaryDesc });
+  }
+  return { href: window.location.href, items };
+};
+
+// 浏览器端：抓详情页。薪资、经验、学历先读类名，再按正文行解析。
+const scrapeDetail = async ({ timeoutMs }) => {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (/\/(?:security-check|verify-slider)(?:[/?#]|$)/.test(window.location.href)) {
+      return { href: window.location.href, security: true };
+    }
+    const text = (document.body && document.body.innerText) || '';
+    const jd = document.querySelector('.job-sec-text') || document.querySelector('[class*="job-sec-text"]');
+    if (text.length >= 200 && (jd || /职位描述|职位详情|岗位职责/.test(text))) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  const href = window.location.href;
+  if (/\/(?:security-check|verify-slider)(?:[/?#]|$)/.test(href)) return { href, security: true };
+  const normalize = (text) => (text || '').replace(/\r/g, '').replace(/[ \t\u00a0]+/g, ' ').trim();
+  const firstText = (selectors) => {
+    for (const selector of selectors) {
+      const node = document.querySelector(selector);
+      const text = normalize(node && node.textContent);
+      if (text) return text;
+    }
+    return '';
+  };
+  const text = (document.body && document.body.innerText) || '';
+  const lines = text.split('\n').map((line) => normalize(line)).filter(Boolean);
+  const salaryPattern = /(?:\d+(?:\.\d+)?\s*[-~–—至]\s*\d+(?:\.\d+)?\s*[KkＫｋ](?:\s*[·•]\s*\d+\s*薪)?|\d+\s*[-~–—至]\s*\d+\s*元\s*\/\s*(?:月|天|时)|薪资面议)/;
+  let salaryDesc = firstText(['.salary', '.job-salary', '.info-primary .salary', '[class*="salary"]']);
+  if (!salaryPattern.test(salaryDesc)) salaryDesc = lines.find((line) => salaryPattern.test(line) && line.length < 100) || salaryDesc;
+  let address = firstText(['.location-address', '.job-location .location-address', '[class*="location-address"]']);
+  if (!address) {
+    const anchor = lines.findIndex((line) => /^(?:工作地址|工作地点|职位地址|地址)[:：]?$/.test(line));
+    if (anchor >= 0) {
+      address = lines.slice(anchor + 1).find((line) => line.length > 2 && !/^(?:职位描述|职位详情|岗位职责|公司介绍)/.test(line)) || '';
+    }
+    if (!address) {
+      const inline = lines.find((line) => /^(?:工作地址|工作地点|职位地址|地址)[:：]/.test(line));
+      address = inline ? inline.replace(/^(?:工作地址|工作地点|职位地址|地址)[:：]\s*/, '') : '';
+    }
+  }
+  let jd = firstText(['.job-sec-text', '.job-detail-section .text', '[class*="job-sec-text"]']);
+  if (!jd) {
+    // 文本兜底：截取职位描述与公司/福利分界之间的正文，避免整页导航混入 JD。
+    const start = lines.findIndex((line) => /^(?:职位描述|职位详情|岗位职责|工作职责|职位介绍)[:：]?$/.test(line));
+    if (start >= 0) {
+      const endMarkers = /^(?:公司介绍|公司简介|公司信息|公司福利|职位福利|福利待遇|工作地点|工作地址|工商信息|职位发布者)/;
+      const collected = [];
+      for (const line of lines.slice(start + 1)) {
+        if (endMarkers.test(line)) break;
+        collected.push(line);
+      }
+      jd = collected.join('\n');
+    }
+  }
+  // 经验/学历常与薪资同一行；用正则抽取，保留“经验不限”“应届”“学历不限”。
+  const findExperience = () => {
+    const nodeText = firstText(['.job-requirements', '.info-primary p', '.job-primary .info-primary p']);
+    const source = `${nodeText}\n${text}`;
+    const explicit = source.match(/(?:经验不限|在校\/应届|应届(?:生|毕业生)?|\d+\s*[-~–—至]\s*\d+\s*年|\d+\s*年(?:以上|以内)?|[一两三四五六七八九十]+年(?:以上|以内)?)/);
+    return explicit ? explicit[0].replace(/\s+/g, '') : '';
+  };
+  const findDegree = () => {
+    const nodeText = firstText(['.job-requirements', '.info-primary p', '.job-primary .info-primary p']);
+    const source = `${nodeText}\n${text}`;
+    const explicit = source.match(/(?:学历不限|初中|中专|中技|高中|大专|本科|硕士|博士|MBA|EMBA)/);
+    return explicit ? explicit[0] : '';
+  };
+  return {
+    href,
+    security: false,
+    address,
+    jd: jd.slice(0, 3000),
+    salaryDesc,
+    experienceName: findExperience(),
+    degreeName: findDegree(),
+    text: text.slice(0, 20000),
+  };
+};
+
+// 安全校验不做任何自动绕过，返回 false 让主流程立即停止。
+async function ensureNotSecurity(send, stage) {
+  const href = await evaluate(send, 'window.location.href');
+  if (SECURITY_PATH.test(String(href || ''))) {
+    console.error(`命中安全校验，请人工接管（${stage}：${href}）`);
+    return false;
+  }
+  return true;
+}
+
+async function navigate(send, url, minLen, timeoutMs) {
+  // gotoPage 负责真实导航；其正文等待对列表页足够，对详情页随后再按 JD 等一次。
+  await gotoPage(send, url, { minLen, timeoutMs });
+  return evaluate(send, browserFunction(waitForBodyText, { minLen, timeoutMs }));
+}
+
+function parseArgs(argv) {
+  const options = { keyword: '', city: '', limit: 10, pages: 1, port: 9222 };
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--city' || arg === '--limit' || arg === '--pages' || arg === '--port') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少参数值`);
+      options[arg.slice(2)] = value;
+      i += 1;
+    } else if (arg === '--help' || arg === '-h') {
+      options.help = true;
+    } else if (arg.startsWith('--')) {
+      throw new Error(`未知参数：${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+  options.keyword = positional.join(' ').trim();
+  options.limit = Number(options.limit);
+  options.pages = Number(options.pages);
+  options.port = Number(options.port);
+  if (!options.help && !options.keyword) throw new Error('请提供搜索关键词，例如：node search.mjs "质量管理" --city 长沙');
+  if (!Number.isInteger(options.limit) || options.limit < 1) throw new Error('--limit 必须是正整数');
+  if (!Number.isInteger(options.pages) || options.pages < 1) throw new Error('--pages 必须是正整数');
+  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) throw new Error('--port 必须是 1-65535 的整数');
+  return options;
+}
+
+function safeKeyword(keyword) {
+  // 允许中英文和数字，其余（含空格、路径分隔符）统一替换为下划线。
+  const safe = keyword.replace(/[^A-Za-z0-9\u4e00-\u9fff]/g, '_');
+  return safe || '关键词';
+}
+
+function printUsage() {
+  console.log('用法：node search.mjs "<关键词>" --city 长沙 --limit 10 --pages 1 [--port 9222]');
+  console.log('city 缺省时遍历 profile.cities（长沙/深圳/广州）；输出目录为 ~/.boss-apply/out/');
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.help) {
+    printUsage();
+    return;
+  }
+  const [cityCodes, profile] = await Promise.all([
+    readFile(path.join(ASSETS_DIR, 'city_codes.json'), 'utf8').then(JSON.parse),
+    readProfile(),
+  ]);
+  const cities = options.city ? [options.city] : profile.cities;
+  if (!Array.isArray(cities) || !cities.length) throw new Error('profile.cities 为空，且未指定 --city');
+  for (const city of cities) {
+    if (!cityCodes[city]) throw new Error(`未找到城市代码：${city}`);
+  }
+
+  const { send, close } = await connectCDP(options.port);
+  try {
+    const login = await checkLogin(send);
+    if (!login || !login.loggedIn) {
+      console.error('请先在 Edge 里登录 BOSS直聘');
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`登录检查通过，开始搜索“${options.keyword}”（城市：${cities.join('、')}）`);
+
+    let stopped = false;
+    for (const city of cities) {
+      if (stopped) break;
+      const seen = new Set();
+      const candidates = [];
+      let rawCount = 0;
+      let cityCount = 0;
+      let security = false;
+
+      for (let page = 1; page <= options.pages; page += 1) {
+        const url = `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(options.keyword)}&city=${cityCodes[city]}&page=${page}`;
+        console.log(`\n[${city}] 打开列表第 ${page}/${options.pages} 页：${url}`);
+        await navigate(send, url, 500, 30000);
+        if (!(await ensureNotSecurity(send, `${city}列表第${page}页`))) {
+          stopped = true;
+          security = true;
+          break;
+        }
+        const result = await evaluate(send, browserFunction(scrapeCards, city));
+        if (!result) throw new Error('列表抓取未返回结果，可能 CDP 已断开');
+        if (SECURITY_PATH.test(String(result.href || ''))) {
+          console.error('命中安全校验，请人工接管');
+          stopped = true;
+          security = true;
+          break;
+        }
+        const items = Array.isArray(result.items) ? result.items : [];
+        rawCount += items.length;
+        console.log(`[${city}] 第 ${page} 页抓到 ${items.length} 条有效卡片（有职位名和 jobId）`);
+        for (const item of items) {
+          if (!item.jobId || !item.jobName || seen.has(item.jobId)) continue;
+          seen.add(item.jobId);
+          if (!String(item.location || '').includes(city)) continue;
+          cityCount += 1;
+          candidates.push({ ...item, city });
+        }
+        // 多页之间也留随机间隔，避免快速连续翻页触发风控。
+        if (page < options.pages) await sleep(rand(1800, 3000));
+      }
+      if (security) break;
+
+      // limit 限制进入详情页的岗位数；被 base 过滤的名额不补抓下一页。
+      const selected = candidates.slice(0, options.limit);
+      console.log(`[${city}] 列表汇总：抓到 ${rawCount} 条 → 去重且 location 含“${city}” ${cityCount} 条 → 本次检查详情 ${selected.length} 条`);
+      const confirmed = [];
+      for (let i = 0; i < selected.length; i += 1) {
+        const job = selected[i];
+        const detailUrl = `https://www.zhipin.com/job_detail/${job.jobId}.html`;
+        console.log(`[${city}] (${i + 1}/${selected.length}) 检查详情：${job.jobName} / ${job.company || '公司未知'} / ${job.jobId}`);
+        await navigate(send, detailUrl, 200, 30000);
+        if (!(await ensureNotSecurity(send, `${city} ${job.jobId}详情`))) {
+          stopped = true;
+          break;
+        }
+        const detail = await evaluate(send, browserFunction(scrapeDetail, { timeoutMs: 30000 }));
+        if (!detail) throw new Error(`详情抓取未返回结果：${job.jobId}`);
+        if (detail.security || SECURITY_PATH.test(String(detail.href || ''))) {
+          console.error('命中安全校验，请人工接管');
+          stopped = true;
+          break;
+        }
+        // base 双重确认：只认详情页「工作地址」是否含目标城市。
+        // 不用整页正文判定——正文里的城市名可能是公司总部地址或推荐位，不代表该岗位实际 base。
+        // 工作地址缺失/不含城市名 → 剔除，宁缺毋滥。
+        const addressHasCity = String(detail.address || '').includes(city);
+        if (!addressHasCity) {
+          console.log(`[${city}] base 不符/无法确认，剔除：${job.jobName}（工作地址：${detail.address || '未读取到'}）`);
+        } else {
+          confirmed.push({
+            jobId: job.jobId,
+            jobName: job.jobName,
+            company: job.company,
+            salaryDesc: detail.salaryDesc || job.salaryDesc,
+            city,
+            location: job.location,
+            address: detail.address || '',
+            experienceName: detail.experienceName || '',
+            degreeName: detail.degreeName || '',
+            jd: String(detail.jd || '').slice(0, 3000),
+          });
+          console.log(`[${city}] base 确认：${job.jobName}（工作地址含“${city}”）`);
+        }
+        // 详情请求之间固定随机间隔；安全校验或最后一个岗位后无需再等待。
+        if (i < selected.length - 1) await sleep(rand(1800, 3000));
+      }
+
+      console.log(`[${city}] 统计：抓了多少 ${rawCount} → 在目标城市多少 ${cityCount} → base 确认后多少 ${confirmed.length}`);
+      if (stopped) {
+        // 安全校验中止：绝不写输出文件，也不覆盖已有正常结果，避免残缺结果被当成完整批次消费。
+        console.log(`[${city}] 因安全校验中止，本次未写输出文件；已确认 ${confirmed.length} 条，请人工接管后重跑。`);
+      } else {
+        await mkdir(OUT_DIR, { recursive: true });
+        const outPath = path.join(OUT_DIR, `${city}-${safeKeyword(options.keyword)}.json`);
+        await writeFile(outPath, `${JSON.stringify(confirmed, null, 2)}\n`, 'utf8');
+        console.log(`[${city}] 输出路径：${outPath}`);
+      }
+      if (stopped) break;
+      if (city !== cities[cities.length - 1]) await sleep(rand(1800, 3000));
+    }
+    if (stopped) process.exitCode = 2;
+  } finally {
+    // 只关闭 CDP 连接，不关闭用户的 Edge 窗口。
+    await close();
+  }
+}
+
+main().catch((error) => {
+  console.error(`搜索失败：${error && error.stack ? error.stack : error}`);
+  process.exitCode = 1;
+});
