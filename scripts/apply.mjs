@@ -188,6 +188,56 @@ async function waitForPopupChat(send, maxMs = 6000) {
   }
   return false;
 }
+
+/**
+ * 等待聊天就绪（BOSS 2026-11 实际行为）：
+ *  - JS 点击 <a redirect-url> 后约 1s 直接跳到聊天页并打开会话，输入框即出现；
+ *  - 若此前已沟通过，会弹「已向BOSS发送消息」确认框，需点其中「继续沟通」后自动跳转。
+ * 返回 { type: 'chat' | 'popup' | 'none', dialogClicked }。
+ */
+async function waitForChatReady(send, maxMs = 15000) {
+  const deadline = Date.now() + maxMs;
+  let dialogClicked = 0;
+  while (Date.now() < deadline) {
+    const st = await evaluate(send, `(() => {
+      const ta = !!document.querySelector('textarea.input-area');
+      const ci = (() => {
+        const e = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
+        if (!e) return false;
+        const r = e.getBoundingClientRect();
+        return r.width > 4 && r.height > 0;
+      })();
+      // 只在弹窗容器（fixed 定位）内找「继续沟通」，避免点到背景页面同名按钮。
+      let dlgBtn = null;
+      const body = document.body ? document.body.innerText : '';
+      if (body.includes('已向BOSS发送消息')) {
+        for (const el of document.querySelectorAll('a,button,div,span')) {
+          if ((el.textContent || '').trim() !== '继续沟通') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 20 || r.height <= 10) continue;
+          let p = el, inFixed = false;
+          while (p && p !== document.body) {
+            if (getComputedStyle(p).position === 'fixed') { inFixed = true; break; }
+            p = p.parentElement;
+          }
+          if (inFixed) { dlgBtn = { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; break; }
+        }
+      }
+      return { ta, ci, dlgBtn };
+    })()`);
+    if (st.ci) return { type: 'chat', dialogClicked };
+    if (st.ta) return { type: 'popup', dialogClicked };
+    if (st.dlgBtn) {
+      log('  检测到“已向BOSS发送消息”确认框，点击“继续沟通”');
+      await clickAt(send, st.dlgBtn.x, st.dlgBtn.y);
+      dialogClicked += 1;
+      await sleep(rand(1200, 2000));
+      continue;
+    }
+    await sleep(400);
+  }
+  return { type: 'none', dialogClicked };
+}
 // 用原生 setter 写入 textarea 并派发 input 事件（普通 Input.insertText 对该弹窗无效）。
 function setPopupText(send, text) {
   return evaluate(send, `(() => {
@@ -396,15 +446,12 @@ async function main() {
                 log('  未找到 redirect-url 链接，坐标点击沟通按钮');
                 await clickAt(send, button.x, button.y);
               }
-              await sleep(rand(800, 1400));
-              await assertNoSecurityCheck(send);
-
-              // 轮询等待弹窗聊天渲染（最长6s），优先走弹窗路径。
-              let hasPopup = await waitForPopupChat(send, 6000);
+              // 统一等待聊天就绪：约1s直接进聊天页；若弹确认框则点「继续沟通」后自动跳转。
+              const ready = await waitForChatReady(send, 15000);
+              log(`  聊天就绪：${ready.type}${ready.dialogClicked ? `（处理确认框 ${ready.dialogClicked} 次）` : ''}`);
               let sentOk = false;
-              if (hasPopup) {
-                // 新弹窗聊天：textarea.input-area + .send-message
-                log('  检测到弹窗聊天，走弹窗发送');
+              if (ready.type === 'popup') {
+                // 弹窗聊天：textarea.input-area + .send-message
                 const written = await setPopupText(send, copy.message);
                 await sleep(rand(300, 600));
                 if (written >= 20) {
@@ -413,49 +460,11 @@ async function main() {
                   sentOk = clicked && await popupHasSent(send, copy.message);
                 }
                 status = sentOk ? 'sent' : 'uncertain';
-                note = `弹窗发送 written=${written} clicked=${await evaluate(send, `!!document.querySelector('.send-message')`)} verified=${sentOk}`;
-              } else {
-                // 兜底：先再等一次弹窗（可能渲染较慢），仍无再走「已向BOSS发送消息」→继续沟通。
-                hasPopup = await waitForPopupChat(send, 4000);
-                if (hasPopup) {
-                  const written = await setPopupText(send, copy.message);
-                  await sleep(rand(300, 600));
-                  const clicked = written >= 20 && await clickPopupSend(send);
-                  await sleep(rand(1500, 2500));
-                  sentOk = clicked && await popupHasSent(send, copy.message);
-                  status = sentOk ? 'sent' : 'uncertain';
-                  note = `弹窗(延迟)发送 written=${written} verified=${sentOk}`;
-                } else {
-                const sentDlg = await evaluate(send, FIND_SENT_DIALOG);
-                if (sentDlg?.x !== undefined) {
-                  log('  检测到“已向BOSS发送消息”弹窗，点击“继续沟通”');
-                  await clickAt(send, sentDlg.x, sentDlg.y);
-                  await sleep(rand(1500, 2500));
-                  await assertNoSecurityCheck(send);
-                  // 点继续沟通后可能直接弹出聊天 textarea，优先走弹窗路径。
-                  hasPopup = await waitForPopupChat(send, 4000);
-                  if (hasPopup) {
-                    const written = await setPopupText(send, copy.message);
-                    await sleep(rand(300, 600));
-                    const clicked = written >= 20 && await clickPopupSend(send);
-                    await sleep(rand(1500, 2500));
-                    sentOk = clicked && await popupHasSent(send, copy.message);
-                    status = sentOk ? 'sent' : 'uncertain';
-                    note = `弹窗(继续沟通后) written=${written} verified=${sentOk}`;
-                  }
-                }
-                if (!hasPopup) {
-                const confirm = await evaluate(send, FIND_NEW_JOB_CONFIRM);
-                if (confirm?.x !== undefined) {
-                  log('  检测到新职位确认弹窗，点击“沟通新职位”');
-                  await clickAt(send, confirm.x, confirm.y);
-                  await sleep(rand(1000, 1800));
-                  await assertNoSecurityCheck(send);
-                }
-                const input = await locateChatInput(send, job);
-                // DOM 强制聚焦（坐标点击常因坐标漂移点偏，导致 insertText/Enter 落空）。
+                note = `弹窗发送 written=${written} verified=${sentOk}`;
+              } else if (ready.type === 'chat') {
+                // 聊天页 contenteditable：insertText → dispatch input 激活按钮 → 点「发送」
                 await evaluate(send, `(() => {
-                  const el = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable], [contenteditable="true"]');
+                  const el = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
                   if (el) el.focus();
                 })()`);
                 await sleep(rand(300, 600));
@@ -464,9 +473,8 @@ async function main() {
                 const inputLength = await evaluate(send, INPUT_LENGTH);
                 if (inputLength < 20) {
                   status = 'input-failed';
-                  note = `输入后输入框 innerText 长度仅 ${inputLength}`;
+                  note = `输入后输入框长度仅 ${inputLength}`;
                 } else {
-                  // 触发 input 事件激活发送按钮（BOSS 用框架监听输入，Input.insertText 不改 React 状态）。
                   await evaluate(send, `(() => {
                     const el = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
                     if (el) {
@@ -475,27 +483,43 @@ async function main() {
                     }
                   })()`);
                   await sleep(400);
-                  // BOSS 改版后 Enter 不发送，必须点「发送」按钮（.btn-send）。
-                  const sendBtn = await evaluate(send, `(() => {
-                    const b = [...document.querySelectorAll('a,button,div')].find(e =>
-                      (e.textContent||'').trim()==='发送' && /btn-send/.test(String(e.className)) && e.getBoundingClientRect().width>10);
-                    if(!b) return null;
-                    const r=b.getBoundingClientRect();
-                    return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),disabled:/disabled/.test(String(b.className))};
-                  })()`);
-                  if (sendBtn && !sendBtn.disabled) {
-                    await clickAt(send, sendBtn.x, sendBtn.y);
-                  } else {
-                    await pressEnter(send); // 兜底
+                  // BOSS 改版后 Enter 不发送；发送按钮用 JS click（实测坐标点击无效，JS click 有效）。
+                  // 按钮可能延迟启用，最多重试 ~3s。
+                  let sendRes = 'no-btn';
+                  for (let t = 0; t < 10; t += 1) {
+                    sendRes = await evaluate(send, `(() => {
+                      const b = [...document.querySelectorAll('a,button,div')].find(e =>
+                        (e.textContent||'').trim()==='发送' && /btn-send/.test(String(e.className)) && e.getBoundingClientRect().width>10);
+                      if (!b) return 'no-btn';
+                      if (/disabled/.test(String(b.className))) return 'disabled';
+                      b.click();
+                      return 'clicked';
+                    })()`);
+                    if (sendRes === 'clicked') break;
+                    await sleep(300);
+                  }
+                  if (sendRes !== 'clicked') {
+                    // 兜底：按钮仍禁用/未找到时，用坐标点击 + Enter 各试一次。
+                    const sb = await evaluate(send, `(() => {
+                      const b = [...document.querySelectorAll('a,button,div')].find(e =>
+                        (e.textContent||'').trim()==='发送' && /btn-send/.test(String(e.className)) && e.getBoundingClientRect().width>10);
+                      if (!b) return null;
+                      const r = b.getBoundingClientRect();
+                      return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2) };
+                    })()`);
+                    if (sb) await clickAt(send, sb.x, sb.y);
+                    await pressEnter(send);
                   }
                   await sleep(rand(1800, 2800));
                   const remainingLength = await evaluate(send, INPUT_LENGTH);
                   status = remainingLength >= 0 && remainingLength < 10 ? 'sent' : 'uncertain';
-                  note = `发送后输入框 innerText 长度=${remainingLength}`;
+                  note = `发送后输入框长度=${remainingLength}`;
                   sentOk = status === 'sent';
                 }
-                }
-                }
+              } else {
+                // 15s 内始终没有输入框：不重载页面（会冲掉已打开的会话），直接判失败跳过下一家。
+                status = 'error';
+                note = '等待 15s 未出现聊天输入框（定制文案未发送）';
               }
               // sent 和 uncertain 都写台账，stage 区分；默认连 uncertain 也跳过，避免重复发送。
               if (status === 'sent' || status === 'uncertain') {
