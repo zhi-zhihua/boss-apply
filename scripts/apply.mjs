@@ -164,6 +164,64 @@ const FIND_NEW_JOB_CONFIRM = `(() => {
   return { found: false };
 })()`;
 
+// 新版弹窗：点「立即沟通」后弹出「已向BOSS发送消息」，必须点「继续沟通」才进入聊天页。
+const FIND_SENT_DIALOG = `(() => {
+  const body = document.body ? document.body.innerText : '';
+  if (!body.includes('已向BOSS发送消息') && !body.includes('已向 BOSS 发送消息')) return null;
+  for (const el of document.querySelectorAll('a,button,div,span')) {
+    if ((el.textContent || '').trim() !== '继续沟通') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 20 || r.height <= 10 || r.top <= 0 || r.top >= window.innerHeight) continue;
+    return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2), via: 'sent-dialog' };
+  }
+  return { found: false };
+})()`;
+
+// BOSS 2026-11 改版：点「立即沟通」后直接在弹窗里聊天（textarea.input-area + .send-message）。
+const HAS_POPUP_CHAT = `!!document.querySelector('textarea.input-area')`;
+// 轮询等待弹窗聊天出现（点击后渲染有延迟）；最多等 maxMs 毫秒。
+async function waitForPopupChat(send, maxMs = 6000) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    if (await evaluate(send, HAS_POPUP_CHAT)) return true;
+    await sleep(400);
+  }
+  return false;
+}
+// 用原生 setter 写入 textarea 并派发 input 事件（普通 Input.insertText 对该弹窗无效）。
+function setPopupText(send, text) {
+  return evaluate(send, `(() => {
+    const ta = document.querySelector('textarea.input-area');
+    if (!ta) return -1;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, ${JSON.stringify(text)});
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    return ta.value.length;
+  })()`);
+}
+// JS click 发送按钮（坐标点击对该按钮无效）；返回是否成功。
+function clickPopupSend(send) {
+  return evaluate(send, `(() => {
+    const sb = document.querySelector('.send-message');
+    if (!sb || /disable/.test(String(sb.className))) return false;
+    sb.click();
+    return true;
+  })()`);
+}
+// 弹窗内验证：文案是否出现在弹窗文本里。
+function popupHasSent(send, text) {
+  return evaluate(send, `(() => {
+    const dlg = [...document.querySelectorAll('div')].find(e => {
+      const r = e.getBoundingClientRect();
+      return r.width > 250 && getComputedStyle(e).position === 'fixed' && (e.innerText||'').includes('订阅回复消息');
+    });
+    if (!dlg) return false;
+    const needle = ${JSON.stringify(String(text).slice(0, 20))};
+    return (dlg.innerText || '').includes(needle);
+  })()`);
+}
+
 /** 命中滑块、验证码或账号安全校验时立即中止整批，绝不尝试绕过。 */
 async function assertNoSecurityCheck(send) {
   const result = await evaluate(send, `(() => {
@@ -194,7 +252,9 @@ const FIND_INPUT_LOOSE = `(() => {
 })()`;
 
 async function locateChatInput(send, job) {
-  let input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
+  // 只在聊天页用输入框查找；职位页上的 contenteditable/chat-input 类名可能是误匹配。
+  const onChatPage = await evaluate(send, `/\\/web\\/geek\\/chat/.test(location.href)`);
+  let input = onChatPage ? (await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE)) : null;
   if (input) return input;
 
   // 点「立即沟通」后若未直接跳聊天页，进消息页定位会话。
@@ -218,31 +278,34 @@ async function locateChatInput(send, job) {
     const items = Array.from(document.querySelectorAll('.friend-content, [class*="friend-item"], [class*="chat-item"]'));
     const valid = items.filter(el => {
       const r = el.getBoundingClientRect();
-      return r && r.width >= 40 && r.left <= 320 && r.top < window.innerHeight;
+      return r && r.width >= 40 && r.left <= 320;
     });
+    let target = null, via = '';
     // 1) 名称匹配
     for (const el of valid) {
       const t = (el.innerText || el.textContent || '');
-      if ((company && t.includes(company)) || (jobName && t.includes(jobName))) {
-        const r = el.getBoundingClientRect();
-        return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2), via:'name' };
-      }
+      if ((company && t.includes(company)) || (jobName && t.includes(jobName))) { target = el; via = 'name'; break; }
     }
     // 2) 时间等于当前分钟的最新会话（刚建立的沟通）
-    for (const el of valid) {
+    if (!target) for (const el of valid) {
       const t = (el.innerText || '');
-      if (t.slice(0,5).includes(hhmm)) {
-        const r = el.getBoundingClientRect();
-        return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2), via:'fresh' };
-      }
+      if (t.slice(0,5).includes(hhmm)) { target = el; via = 'fresh'; break; }
     }
-    return null;
+    if (!target) return null;
+    // 关键：先滚动到视口内再取坐标，否则点在视口外无效。
+    target.scrollIntoView({ block: 'center' });
+    const r = target.getBoundingClientRect();
+    return { x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2), via };
   })()`);
   if (!conversation) throw new Error('消息页找不到匹配该公司/岗位或刚建立的会话，为避免发错对象已跳过');
   log(`  定位会话 via=${conversation.via}`);
   await clickAt(send, conversation.x, conversation.y);
-  await sleep(rand(1200, 2000));
-  input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
+  // 等待聊天区真正渲染（chat-no-data 消失、出现输入框）
+  for (let w = 0; w < 8; w++) {
+    await sleep(500);
+    input = await evaluate(send, FIND_INPUT) || await evaluate(send, FIND_INPUT_LOOSE);
+    if (input) break;
+  }
   if (!input) throw new Error('打开目标会话后仍未找到聊天输入框');
   return input;
 }
@@ -317,54 +380,109 @@ async function main() {
               status = 'dry';
               log(`  [演练] 不点击、不输入、不发送；完整文案共 ${Array.from(copy.message).length} 字`);
             } else {
-              await clickAt(send, button.x, button.y);
-              await sleep(rand(2000, 3000));
+              // BOSS 用 <a redirect-url> 实现沟通，JS 点击比坐标点击更可靠（坐标常点偏导致无反应）。
+              // 「继续沟通」按钮没有 redirect-url，JS click 失败时回退到坐标点击。
+              const jsClicked = await evaluate(send, `(() => {
+                const el = [...document.querySelectorAll('a[redirect-url]')].find(e => /\\/web\\/geek\\/chat/.test(e.getAttribute('redirect-url')||'') && e.getBoundingClientRect().width > 4);
+                if (el) { el.click(); return true; }
+                return false;
+              })()`);
+              if (!jsClicked) {
+                log('  未找到 redirect-url 链接，坐标点击沟通按钮');
+                await clickAt(send, button.x, button.y);
+              }
+              await sleep(rand(800, 1400));
               await assertNoSecurityCheck(send);
 
-              // 仅在出现新职位确认文案时处理弹窗；无确认按钮则不盲点其他元素。
-              const confirm = await evaluate(send, FIND_NEW_JOB_CONFIRM);
-              if (confirm?.x !== undefined) {
-                log('  检测到新职位确认弹窗，点击“沟通新职位”');
-                await clickAt(send, confirm.x, confirm.y);
-                await sleep(rand(1000, 1800));
-                await assertNoSecurityCheck(send);
-              } else if (confirm?.found === false) {
-                throw new Error('检测到新职位确认弹窗，但未找到“沟通新职位”按钮');
-              }
-
-              const input = await locateChatInput(send, job);
-              await clickAt(send, input.x, input.y);
-              await sleep(rand(300, 600));
-              await insertText(send, copy.message);
-              await sleep(rand(300, 600));
-              const inputLength = await evaluate(send, INPUT_LENGTH);
-              if (inputLength < 20) {
-                status = 'input-failed';
-                note = `输入后输入框 innerText 长度仅 ${inputLength}`;
-              } else {
-                await pressEnter(send);
-                await sleep(rand(1800, 2800));
-                // 只读聊天输入框：绝不查 body.innerText，避免左侧会话列表污染验证。
-                const remainingLength = await evaluate(send, INPUT_LENGTH);
-                status = remainingLength >= 0 && remainingLength < 10 ? 'sent' : 'uncertain';
-                note = `发送后输入框 innerText 长度=${remainingLength}`;
-                // 只有确认 sent 才写台账标 greeted；uncertain 不写台账，
-                // 避免"实际没发出去却被标成已打招呼"导致后续 reply 误判或漏投。
-                if (status === 'sent') {
-                  ledger.applied[jobId] = {
-                    jobName,
-                    company: job.company || '',
-                    city: job.city || '',
-                    salary: job.salary ?? job.salaryDesc ?? '',
-                    at: new Date().toISOString(),
-                    stage: 'greeted',
-                  };
-                  await mkdir(DATA_DIR, { recursive: true });
-                  await writeFile(LEDGER_PATH, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
-                  log(`  台账已更新：${LEDGER_PATH}`);
-                } else {
-                  log('  ⚠️ 发送结果不确定，未写入台账（可人工核实后重跑该岗）');
+              // 轮询等待弹窗聊天渲染（最长6s），优先走弹窗路径。
+              let hasPopup = await waitForPopupChat(send, 6000);
+              let sentOk = false;
+              if (hasPopup) {
+                // 新弹窗聊天：textarea.input-area + .send-message
+                log('  检测到弹窗聊天，走弹窗发送');
+                const written = await setPopupText(send, copy.message);
+                await sleep(rand(300, 600));
+                if (written >= 20) {
+                  const clicked = await clickPopupSend(send);
+                  await sleep(rand(1500, 2500));
+                  sentOk = clicked && await popupHasSent(send, copy.message);
                 }
+                status = sentOk ? 'sent' : 'uncertain';
+                note = `弹窗发送 written=${written} clicked=${await evaluate(send, `!!document.querySelector('.send-message')`)} verified=${sentOk}`;
+              } else {
+                // 兜底：先再等一次弹窗（可能渲染较慢），仍无再走「已向BOSS发送消息」→继续沟通。
+                hasPopup = await waitForPopupChat(send, 4000);
+                if (hasPopup) {
+                  const written = await setPopupText(send, copy.message);
+                  await sleep(rand(300, 600));
+                  const clicked = written >= 20 && await clickPopupSend(send);
+                  await sleep(rand(1500, 2500));
+                  sentOk = clicked && await popupHasSent(send, copy.message);
+                  status = sentOk ? 'sent' : 'uncertain';
+                  note = `弹窗(延迟)发送 written=${written} verified=${sentOk}`;
+                } else {
+                const sentDlg = await evaluate(send, FIND_SENT_DIALOG);
+                if (sentDlg?.x !== undefined) {
+                  log('  检测到“已向BOSS发送消息”弹窗，点击“继续沟通”');
+                  await clickAt(send, sentDlg.x, sentDlg.y);
+                  await sleep(rand(1500, 2500));
+                  await assertNoSecurityCheck(send);
+                  // 点继续沟通后可能直接弹出聊天 textarea，优先走弹窗路径。
+                  hasPopup = await waitForPopupChat(send, 4000);
+                  if (hasPopup) {
+                    const written = await setPopupText(send, copy.message);
+                    await sleep(rand(300, 600));
+                    const clicked = written >= 20 && await clickPopupSend(send);
+                    await sleep(rand(1500, 2500));
+                    sentOk = clicked && await popupHasSent(send, copy.message);
+                    status = sentOk ? 'sent' : 'uncertain';
+                    note = `弹窗(继续沟通后) written=${written} verified=${sentOk}`;
+                  }
+                }
+                if (!hasPopup) {
+                const confirm = await evaluate(send, FIND_NEW_JOB_CONFIRM);
+                if (confirm?.x !== undefined) {
+                  log('  检测到新职位确认弹窗，点击“沟通新职位”');
+                  await clickAt(send, confirm.x, confirm.y);
+                  await sleep(rand(1000, 1800));
+                  await assertNoSecurityCheck(send);
+                }
+                const input = await locateChatInput(send, job);
+                await clickAt(send, input.x, input.y);
+                await sleep(rand(300, 600));
+                await insertText(send, copy.message);
+                await sleep(rand(300, 600));
+                const inputLength = await evaluate(send, INPUT_LENGTH);
+                if (inputLength < 20) {
+                  status = 'input-failed';
+                  note = `输入后输入框 innerText 长度仅 ${inputLength}`;
+                } else {
+                  await pressEnter(send);
+                  await sleep(rand(1800, 2800));
+                  const remainingLength = await evaluate(send, INPUT_LENGTH);
+                  status = remainingLength >= 0 && remainingLength < 10 ? 'sent' : 'uncertain';
+                  note = `发送后输入框 innerText 长度=${remainingLength}`;
+                  sentOk = status === 'sent';
+                }
+                }
+                }
+              }
+              // 只有确认发送成功才写台账标 greeted；uncertain 不写台账，
+              // 避免"实际没发出去却被标成已打招呼"导致后续 reply 误判或漏投。
+              if (status === 'sent') {
+                ledger.applied[jobId] = {
+                  jobName,
+                  company: job.company || '',
+                  city: job.city || '',
+                  salary: job.salary ?? job.salaryDesc ?? '',
+                  at: new Date().toISOString(),
+                  stage: 'greeted',
+                };
+                await mkdir(DATA_DIR, { recursive: true });
+                await writeFile(LEDGER_PATH, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+                log(`  台账已更新：${LEDGER_PATH}`);
+              } else {
+                log('  ⚠️ 发送结果不确定，未写入台账（可人工核实后重跑该岗）');
               }
             }
           }
