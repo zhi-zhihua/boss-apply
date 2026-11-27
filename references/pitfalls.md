@@ -25,3 +25,8 @@
 ## 数据
 - 个人数据（profile/ledger/out）放 `~/.boss-apply/`，与代码目录分离，避免升级 skill 时抹掉。
 - 台账写盘用 tmp+rename，防半截 JSON。
+
+## 2026-11 本轮确认
+- BOSS 弹窗聊天使用 `textarea.input-area` / `.send-message`；聊天页 contenteditable 需触发 `input` 事件激活发送按钮，再点 `.btn-send`。
+- 公司名 trim 后为空白时不参与公司去重。
+- out 旧批次已备份并清理；今后每次新搜索、新投递，不复用旧清单。

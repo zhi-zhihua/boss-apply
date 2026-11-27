@@ -164,6 +164,17 @@ const scrapeDetail = async ({ timeoutMs }) => {
       jd = collected.join('\n');
     }
   }
+  const company = firstText([
+    '.company-info .name',
+    '.job-detail .company-name',
+    '.company-name',
+    '.company-info a[href*="/gongsi/"]',
+    '.job-detail a[href*="/gongsi/"]',
+    '.job-primary a[href*="/gongsi/"]',
+    '.info-company a[href*="/gongsi/"]',
+    '.company-info a',
+    '.company-name a',
+  ]);
   // 经验/学历常与薪资同一行；用正则抽取，保留“经验不限”“应届”“学历不限”。
   const findExperience = () => {
     const nodeText = firstText(['.job-requirements', '.info-primary p', '.job-primary .info-primary p']);
@@ -180,6 +191,7 @@ const scrapeDetail = async ({ timeoutMs }) => {
   return {
     href,
     security: false,
+    company,
     address,
     jd: jd.slice(0, 3000),
     salaryDesc,
@@ -342,7 +354,8 @@ async function main() {
           confirmed.push({
             jobId: job.jobId,
             jobName: job.jobName,
-            company: job.company,
+            // 详情页公司名优先；抓不到才回退列表页，且始终保留 company 键。
+            company: String(detail.company || job.company || ''),
             salaryDesc: detail.salaryDesc || job.salaryDesc,
             city,
             location: job.location,

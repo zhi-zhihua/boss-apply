@@ -377,24 +377,91 @@ async function handleConversation(send, convo, ledger, profile, dryRun) {
     await sleep(rand(800, 1500));
   }
 
-  // f. 可选：补一句说明（先聚焦聊天输入框，否则 insertText 会落空）
+  // f. 可选：补一句说明。BOSS 2026-11 改版后存在新（弹窗 textarea）/旧（contenteditable）两种聊天输入框：
+  //    1) 弹窗 textarea.input-area：Input.insertText 无效，必须用原生 setter 写值 + dispatch input，发送用 JS click .send-message；
+  //    2) 旧 .chat-input[contenteditable]：沿用 insertText，但发送改为点 .btn-send（带"发送"文字），输入后先 dispatch input 激活按钮。
   try {
-    const input = await evaluate(send, `(() => {
-      const el = document.querySelector('div.chat-input[contenteditable="true"], .chat-input[contenteditable]');
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 4 || r.height <= 0) return null;
-      return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) };
-    })()`);
-    if (input) {
-      await clickAt(send, input.x, input.y);
-      await sleep(rand(300, 600));
-      await insertText(send, '这是我的简历，请您查收~');
-      await sleep(rand(300, 600));
-      await pressEnter(send);
+    // 先探测当前是哪种聊天形态
+    const hasPopup = await evaluate(send, `!!document.querySelector('textarea.input-area')`);
+    if (hasPopup) {
+      // 新弹窗：原生 setter 写值 + 派发 input/change，再 JS click 发送按钮（参考 apply.mjs 的 setPopupText / clickPopupSend）
+      const written = await evaluate(send, `(() => {
+        const ta = document.querySelector('textarea.input-area');
+        if (!ta) return -1;
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(ta, '这是我的简历，请您查收~');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.dispatchEvent(new Event('change', { bubbles: true }));
+        return ta.value.length;
+      })()`);
+      if (typeof written === 'number' && written >= 5) {
+        await sleep(rand(300, 600));
+        const clicked = await evaluate(send, `(() => {
+          const sb = document.querySelector('.send-message');
+          if (!sb || /disable/.test(String(sb.className))) return false;
+          sb.click();
+          return true;
+        })()`);
+        if (clicked) {
+          log('  已通过弹窗 textarea + .send-message 补发说明文字。');
+        } else {
+          warn('  弹窗发送按钮 .send-message 不可用（可能处于禁用态），补充说明未发出（附件已上传，不影响主流程）');
+        }
+      } else {
+        warn('  弹窗 textarea 写值失败，补充说明未发出（附件已上传，不影响主流程）');
+      }
       await sleep(rand(600, 1200));
     } else {
-      warn('  未找到聊天输入框，跳过补充说明（附件已上传，不影响主流程）');
+      // 旧聊天页：contenteditable 输入框
+      const input = await evaluate(send, `(() => {
+        const el = document.querySelector('div.chat-input[contenteditable="true"], .chat-input[contenteditable]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 4 || r.height <= 0) return null;
+        return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) };
+      })()`);
+      if (input) {
+        await clickAt(send, input.x, input.y);
+        await sleep(rand(300, 600));
+        await insertText(send, '这是我的简历，请您查收~');
+        await sleep(rand(200, 400));
+        // insertText 不一定触发框架监听，补 dispatch input 激活"发送"按钮
+        await evaluate(send, `(() => {
+          const el = document.querySelector('div.chat-input[contenteditable="true"], .chat-input[contenteditable]');
+          if (!el) return false;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+          return true;
+        })()`);
+        await sleep(rand(300, 600));
+        // 定位 .btn-send（带"发送"文字）的真实坐标，用坐标点击发送（el.click() 对该按钮无效）
+        const sendBtn = await evaluate(send, `(() => {
+          const cands = Array.from(document.querySelectorAll('.btn-send'));
+          const el = cands.find(e => {
+            const r = e.getBoundingClientRect();
+            if (!r || r.width < 20 || r.height < 16) return false;
+            const t = (e.innerText || e.textContent || '').trim();
+            return /发送/.test(t);
+          }) || cands.find(e => {
+            const r = e.getBoundingClientRect();
+            return r && r.width >= 20 && r.height >= 16;
+          });
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2),
+                   text: (el.innerText || el.textContent || '').trim() };
+        })()`);
+        if (sendBtn) {
+          log(`  点击旧版发送按钮 .btn-send：${sendBtn.text || '(无文字)'} @(${sendBtn.x},${sendBtn.y})`);
+          await clickAt(send, sendBtn.x, sendBtn.y);
+        } else {
+          // 没找到发送按钮时退回 Enter 兜底
+          warn('  未找到 .btn-send 按钮，退回 Enter 发送');
+          await pressEnter(send);
+        }
+        await sleep(rand(600, 1200));
+      } else {
+        warn('  未找到聊天输入框，跳过补充说明（附件已上传，不影响主流程）');
+      }
     }
   } catch (e) {
     warn(`  补一句话失败（不阻断主流程）：${e.message}`);

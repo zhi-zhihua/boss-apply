@@ -13,5 +13,7 @@
     { "keys": ["数据", "统计", "分析", "Excel"], "text": "统筹N个观测点原始数据，实现零丢失零覆盖，用Excel数据透视表+条件格式做汇总与自动判定" }
   ],
   "greetingMaxLen": 200,
+  "dedupeByCompany": true,
+  "retryUncertain": false,
   "pacing": { "gapMs": [8000, 14000], "maxPerRun": 20 }
 }

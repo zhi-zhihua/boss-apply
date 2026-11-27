@@ -359,9 +359,14 @@ async function main() {
       let note = '';
       let copy = null;
       try {
-        if (Object.hasOwn(ledger.applied, jobId)) {
-          status = 'skipped-ledger';
-          log('  已在投递台账，跳过');
+        if (Object.hasOwn(ledger.applied, jobId) && (ledger.applied[jobId]?.stage !== 'uncertain' || profile.retryUncertain !== true)) {
+          status = ledger.applied[jobId]?.stage === 'uncertain' ? 'skipped-uncertain' : 'skipped-ledger';
+          log(status === 'skipped-uncertain' ? '  上次发送结果不确定，默认跳过（可设 retryUncertain=true 重试）' : '  已在投递台账，跳过');
+        } else if (profile.dedupeByCompany !== false && String(job.company || '').trim() && Object.values(ledger.applied).some(e => String(e.company || '').trim() && String(e.company || '').trim() === String(job.company || '').trim()) && !(Object.hasOwn(ledger.applied, jobId) && ledger.applied[jobId]?.stage === 'uncertain' && profile.retryUncertain === true)) {
+          const previous = Object.values(ledger.applied).find(e => String(e.company || '').trim() && String(e.company || '').trim() === String(job.company || '').trim());
+          status = 'skipped-company';
+          note = `该公司已投过 ${previous?.jobName || '未知岗位'} 岗`;
+          log(`  ${note}，跳过`);
         } else {
           await gotoPage(send, `https://www.zhipin.com/job_detail/${encodeURIComponent(jobId)}.html`);
           await sleep(rand(900, 1500));
@@ -448,7 +453,11 @@ async function main() {
                   await assertNoSecurityCheck(send);
                 }
                 const input = await locateChatInput(send, job);
-                await clickAt(send, input.x, input.y);
+                // DOM 强制聚焦（坐标点击常因坐标漂移点偏，导致 insertText/Enter 落空）。
+                await evaluate(send, `(() => {
+                  const el = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable], [contenteditable="true"]');
+                  if (el) el.focus();
+                })()`);
                 await sleep(rand(300, 600));
                 await insertText(send, copy.message);
                 await sleep(rand(300, 600));
@@ -457,7 +466,28 @@ async function main() {
                   status = 'input-failed';
                   note = `输入后输入框 innerText 长度仅 ${inputLength}`;
                 } else {
-                  await pressEnter(send);
+                  // 触发 input 事件激活发送按钮（BOSS 用框架监听输入，Input.insertText 不改 React 状态）。
+                  await evaluate(send, `(() => {
+                    const el = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
+                    if (el) {
+                      el.dispatchEvent(new Event('input', { bubbles: true }));
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                  })()`);
+                  await sleep(400);
+                  // BOSS 改版后 Enter 不发送，必须点「发送」按钮（.btn-send）。
+                  const sendBtn = await evaluate(send, `(() => {
+                    const b = [...document.querySelectorAll('a,button,div')].find(e =>
+                      (e.textContent||'').trim()==='发送' && /btn-send/.test(String(e.className)) && e.getBoundingClientRect().width>10);
+                    if(!b) return null;
+                    const r=b.getBoundingClientRect();
+                    return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),disabled:/disabled/.test(String(b.className))};
+                  })()`);
+                  if (sendBtn && !sendBtn.disabled) {
+                    await clickAt(send, sendBtn.x, sendBtn.y);
+                  } else {
+                    await pressEnter(send); // 兜底
+                  }
                   await sleep(rand(1800, 2800));
                   const remainingLength = await evaluate(send, INPUT_LENGTH);
                   status = remainingLength >= 0 && remainingLength < 10 ? 'sent' : 'uncertain';
@@ -467,16 +497,15 @@ async function main() {
                 }
                 }
               }
-              // 只有确认发送成功才写台账标 greeted；uncertain 不写台账，
-              // 避免"实际没发出去却被标成已打招呼"导致后续 reply 误判或漏投。
-              if (status === 'sent') {
+              // sent 和 uncertain 都写台账，stage 区分；默认连 uncertain 也跳过，避免重复发送。
+              if (status === 'sent' || status === 'uncertain') {
                 ledger.applied[jobId] = {
                   jobName,
                   company: job.company || '',
                   city: job.city || '',
                   salary: job.salary ?? job.salaryDesc ?? '',
                   at: new Date().toISOString(),
-                  stage: 'greeted',
+                  stage: status === 'sent' ? 'greeted' : 'uncertain',
                 };
                 await mkdir(DATA_DIR, { recursive: true });
                 await writeFile(LEDGER_PATH, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');

@@ -103,6 +103,8 @@ node scripts/apply.mjs --input ~/.boss-apply/out/长沙-质量实习生.json --l
 
 > ⚠️ 点「立即沟通」会先自动发一条 BOSS 默认招呼（**撤不回**），再发定制自我介绍。首次前告知用户。
 
+**公司级去重与 uncertain 台账**：默认启用公司级去重（`dedupeByCompany: true`），同一公司已有任意投递记录时跳过新岗位，记为 `skipped-company`；设为 `false` 可允许同公司不同岗位重复投递。`uncertain`（发送结果不确定）的岗位也会写入台账，stage 为 `uncertain`，默认下批跳过（记 `skipped-uncertain`），避免实际已发出却重复发送。确认没发出的，手动删除 `ledger.json` 里该 jobId 条目即可重投；也可在 profile 设 `retryUncertain: true` 允许重试。
+
 ### 第 3 步：回复监测 + 发附件简历
 
 ```powershell
