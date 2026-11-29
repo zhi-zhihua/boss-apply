@@ -6,3 +6,7 @@ Thumbs.db
 node_modules/
 out/
 *.log
+*.db
+*.db-shm
+*.db-wal
+*.backup-*.json

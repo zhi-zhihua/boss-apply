@@ -112,7 +112,31 @@ node scripts/apply.mjs --input ~/.boss-apply/out/长沙-质量实习生.json --l
 
 > ⚠️ 点「立即沟通」会先自动发一条 BOSS 默认招呼（**撤不回**），再发定制自我介绍。首次前告知用户。
 
-**公司级去重与 uncertain 台账**：默认启用公司级去重（`dedupeByCompany: true`），同一公司已有任意投递记录时跳过新岗位，记为 `skipped-company`；设为 `false` 可允许同公司不同岗位重复投递。`uncertain`（发送结果不确定）的岗位也会写入台账，stage 为 `uncertain`，默认下批跳过（记 `skipped-uncertain`），避免实际已发出却重复发送。确认没发出的，手动删除 `ledger.json` 里该 jobId 条目即可重投；也可在 profile 设 `retryUncertain: true` 允许重试。
+**公司级去重与 uncertain 台账**：默认启用公司级去重（`dedupeByCompany: true`），同一公司已有任意投递记录时跳过新岗位，记为 `skipped-company`；设为 `false` 可允许同公司不同岗位重复投递。`uncertain`（发送结果不确定）的岗位也会写入台账，stage 为 `uncertain`，默认下批跳过（记 `skipped-uncertain`），避免实际已发出却重复发送。确认没发出的，用 `node scripts/ledger.mjs delete <jobId> --yes` 删除后即可重投；也可加 `--retry-uncertain` 或在 profile 设 `retryUncertain: true` 允许重试（发送证据待核验的 `pending` 记录任何开关都不能绕过）。
+
+## SQLite 台账（boss.db）
+
+**投递、回复、CLI 共用同一 SQLite 主台账** `~/.boss-apply/boss.db`（Node ≥22 内置 `node:sqlite`，零依赖）；
+`ledger.json` 只是每次写库后自动生成的**只读快照**，供人工查看，不要手改它——改了也会被下次快照覆盖。
+
+- 首次运行任意脚本时，若目录里存在旧 `ledger.json` 而数据库为空，会**先字节级备份**（`ledger.json.backup-*.json`）再自动迁移；
+  数据库一旦初始化，旧 JSON 的增删不会再影响台账。
+- 独立增删查改用 CLI：
+
+```powershell
+node scripts/ledger.mjs list                          # 全部投递（支持 --stage/--company/--city/--keyword/--limit）
+node scripts/ledger.mjs show <jobId>                  # 单条完整详情 + events 轨迹 + HR 回复
+node scripts/ledger.mjs add <jobId> --jobName X --company X --city X [--stage X]
+node scripts/ledger.mjs update <jobId> --stage replied --note X
+node scripts/ledger.mjs delete <jobId> --yes          # 软删除，保留轨迹与简历发送证据
+node scripts/ledger.mjs stats                         # 总数/阶段/城市/公司分布
+node scripts/ledger.mjs export                        # 手动刷新 ledger.json 快照
+node scripts/ledger.mjs reply <jobId> --hr X --content X   # 记录 HR 回复，stage 转 replied
+```
+
+- 测试或多库场景用 `--db <路径>`（或环境变量 `BOSS_APPLY_DATA_DIR`）完全隔离，不会碰默认目录。
+- 发送成功但写库失败时，`out/pending-ledger.jsonl` 会留一条"待人工核实"证据并停止本批，绝不自动重发。
+
 
 ### 第 3 步：回复监测 + 发附件简历
 
@@ -122,6 +146,7 @@ node scripts/reply.mjs --interval 60     # 每 60s 轮询
 ```
 
 检测 HR 回复 → `DOM.setFileInputFiles` 发简历 → 验证右侧出现附件才标 `resume_sent`（不误标、可重试）。
+简历去重看**累计历史证据**（resumeAt/发送事件/回复已处理），后续阶段推进或 HR 再回复都不会导致重发同一份简历。
 
 ## 安全边界（务必遵守）
 

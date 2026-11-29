@@ -4,8 +4,7 @@
  * 仅通过 cdp.mjs 操作浏览器，不自行实现 CDP，也不使用第三方依赖。
  */
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readFileSync, appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -20,14 +19,20 @@ import {
   rand,
 } from './cdp.mjs';
 import { ensureEdge } from './session.mjs';
+import {
+  openDb,
+  recordApplication,
+  exportJson,
+  closeDb,
+  DATA_DIR,
+} from './db.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = join(homedir(), '.boss-apply');
 // 个人画像优先读数据目录（用户可改），不存在再回退代码目录模板。
 const PROFILE_PATH = existsSync(join(DATA_DIR, 'profile.json'))
   ? join(DATA_DIR, 'profile.json')
   : resolve(SCRIPT_DIR, '../assets/profile.json');
-const LEDGER_PATH = join(DATA_DIR, 'ledger.json');
+const PENDING_PATH = join(DATA_DIR, 'out', 'pending-ledger.jsonl');
 const RESULTS_PATH = join(DATA_DIR, 'out', 'apply-results.json');
 const CHAT_URL = 'https://www.zhipin.com/web/geek/chat';
 
@@ -36,9 +41,11 @@ const log = (message) => console.log(`[${new Date().toLocaleTimeString('zh-CN', 
 
 /** 解析命令行；--start 是从 0 开始的数组下标，--limit 限制本次读取的岗位数。 */
 function parseArgs(argv) {
-  const options = { input: '', limit: Infinity, start: 0, dry: false, port: 9222 };
+  const options = { input: '', limit: Infinity, start: 0, dry: false, ledgerCheck: false, retryUncertain: false, port: 9222 };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '--ledger-check') { options.ledgerCheck = true; continue; }
+    if (arg === '--retry-uncertain') { options.retryUncertain = true; continue; }
     if (arg === '--dry') {
       options.dry = true;
       continue;
@@ -67,15 +74,44 @@ async function readJson(path, label) {
   }
 }
 
-async function readLedger() {
-  try {
-    const ledger = JSON.parse(await readFile(LEDGER_PATH, 'utf8'));
-    if (!ledger.applied || typeof ledger.applied !== 'object' || Array.isArray(ledger.applied)) ledger.applied = {};
-    return ledger;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`读取台账失败：${error.message}`);
-    return { applied: {} };
+/** DB 是权威；独立待核实日志仅用于阻止已发送写库失败后的自动重发。 */
+function loadEvidence() {
+  const appliedByJob = exportJson().applied;
+  if (existsSync(PENDING_PATH)) {
+    const lines = readFileSync(PENDING_PATH, 'utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      const record = JSON.parse(line); // 损坏证据不能静默忽略，必须在浏览器启动前报错。
+      if (!record.jobId || !record.stage) throw new Error('待核实台账日志结构无效');
+      appliedByJob[record.jobId] = { ...appliedByJob[record.jobId], ...record.job, stage: record.stage, pending: true };
+    }
   }
+  const appliedCompanies = new Map();
+  for (const [jobId, application] of Object.entries(appliedByJob)) {
+    const company = String(application.company || '').trim();
+    if (company && !appliedCompanies.has(company)) appliedCompanies.set(company, { jobId, ...application });
+  }
+  return { appliedByJob, appliedCompanies };
+}
+
+/** 离线检查与实际投递必须共用同一去重判定。 */
+function dedupeDecision(job, profile, appliedByJob, appliedCompanies) {
+  const jobId = String(job.jobId || '').trim();
+  if (!jobId) return { status: 'invalid-job', note: '' };
+  const previous = appliedByJob[jobId];
+  const retrying = previous?.stage === 'uncertain' && !previous.pending && profile.retryUncertain === true;
+  if (previous && !retrying) {
+    return { status: previous.pending ? 'skipped-pending' : previous.stage === 'uncertain' ? 'skipped-uncertain' : 'skipped-ledger', note: previous.pending ? '发送证据待人工核实，禁止自动重发' : '' };
+  }
+  const companyApplication = appliedCompanies.get(String(job.company || '').trim());
+  if (profile.dedupeByCompany !== false && companyApplication && !retrying) {
+    return { status: 'skipped-company', note: `该公司已投过 ${companyApplication.jobName || '未知岗位'} 岗` };
+  }
+  return { status: 'eligible', note: '' };
+}
+
+function appendPending(jobId, job, status, stage, note, error) {
+  mkdirSync(dirname(PENDING_PATH), { recursive: true });
+  appendFileSync(PENDING_PATH, `${JSON.stringify({ at: new Date().toISOString(), source: 'apply.mjs', jobId, job, status, stage, note, error: error.message, action: 'manual-review-no-auto-resend' })}\n`, 'utf8');
 }
 
 /** 将数组按 Unicode 码点截断，避免截断 emoji 等代理对字符。 */
@@ -363,7 +399,23 @@ async function locateChatInput(send, job) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  // 自动拉起专用 Edge（~/.boss-apply/edge-profile），并靠 cookie 备份恢复登录态，用户无需手动登录。
+  // 保护/迁移旧台账及读取发送证据必须早于任何 Edge/CDP 操作；失败则不发消息。
+  openDb();
+  try {
+  const { appliedByJob, appliedCompanies } = loadEvidence();
+  if (options.ledgerCheck) {
+    const source = await readJson(resolve(options.input), '输入岗位 JSON');
+    if (!Array.isArray(source)) throw new Error('输入 JSON 必须是岗位数组');
+    const profile = existsSync(join(DATA_DIR, 'profile.json')) ? await readJson(join(DATA_DIR, 'profile.json'), '候选人画像') : {};
+    if (options.retryUncertain) profile.retryUncertain = true;
+    const jobs = source.slice(options.start, options.limit === Infinity ? undefined : options.start + options.limit);
+    const results = jobs.map((job) => ({ jobId: String(job?.jobId || ''), ...dedupeDecision(job || {}, profile, appliedByJob, appliedCompanies) }));
+    const summary = {};
+    for (const result of results) summary[result.status] = (summary[result.status] || 0) + 1;
+    console.log(JSON.stringify({ ledgerCheck: true, summary, results }, null, 2));
+    return; // 不启动浏览器、不写业务台账/快照/结果文件（首次初始化迁移除外）。
+  }
+  // 自动拉起专用 Edge，并靠 cookie 备份恢复登录态。
   await ensureEdge({ port: options.port });
   const { send, close } = await connectCDP(options.port);
   const summary = {};
@@ -382,12 +434,12 @@ async function main() {
     }
     log('登录态检查通过');
 
-    const [profile, source, ledger] = await Promise.all([
+    const [profile, source] = await Promise.all([
       readJson(PROFILE_PATH, '候选人画像'),
       readJson(resolve(options.input), '输入岗位 JSON'),
-      readLedger(),
     ]);
     if (!Array.isArray(source)) throw new Error('输入 JSON 必须是 search.mjs 产出的岗位数组');
+    if (options.retryUncertain) profile.retryUncertain = true;
     const jobs = source.slice(options.start, options.limit === Infinity ? undefined : options.start + options.limit);
     const maxPerRun = Number(profile.pacing?.maxPerRun) > 0 ? Number(profile.pacing.maxPerRun) : 20;
     const gapMs = Array.isArray(profile.pacing?.gapMs) ? profile.pacing.gapMs : [8000, 14000];
@@ -412,14 +464,11 @@ async function main() {
       let note = '';
       let copy = null;
       try {
-        if (Object.hasOwn(ledger.applied, jobId) && (ledger.applied[jobId]?.stage !== 'uncertain' || profile.retryUncertain !== true)) {
-          status = ledger.applied[jobId]?.stage === 'uncertain' ? 'skipped-uncertain' : 'skipped-ledger';
-          log(status === 'skipped-uncertain' ? '  上次发送结果不确定，默认跳过（可设 retryUncertain=true 重试）' : '  已在投递台账，跳过');
-        } else if (profile.dedupeByCompany !== false && String(job.company || '').trim() && Object.values(ledger.applied).some(e => String(e.company || '').trim() && String(e.company || '').trim() === String(job.company || '').trim()) && !(Object.hasOwn(ledger.applied, jobId) && ledger.applied[jobId]?.stage === 'uncertain' && profile.retryUncertain === true)) {
-          const previous = Object.values(ledger.applied).find(e => String(e.company || '').trim() && String(e.company || '').trim() === String(job.company || '').trim());
-          status = 'skipped-company';
-          note = `该公司已投过 ${previous?.jobName || '未知岗位'} 岗`;
-          log(`  ${note}，跳过`);
+        const decision = dedupeDecision(job, profile, appliedByJob, appliedCompanies);
+        if (decision.status !== 'eligible') {
+          status = decision.status;
+          note = decision.note;
+          log(status === 'skipped-uncertain' ? '  上次发送结果不确定，默认跳过（可设 retryUncertain=true 重试）' : note ? `  ${note}，跳过` : '  已在投递台账，跳过');
         } else {
           await gotoPage(send, `https://www.zhipin.com/job_detail/${encodeURIComponent(jobId)}.html`);
           await sleep(rand(900, 1500));
@@ -526,17 +575,36 @@ async function main() {
               }
               // sent 和 uncertain 都写台账，stage 区分；默认连 uncertain 也跳过，避免重复发送。
               if (status === 'sent' || status === 'uncertain') {
-                ledger.applied[jobId] = {
+                const stage = status === 'sent' ? 'greeted' : 'uncertain';
+                // 先保存本批发送证据，再尝试原子写岗位+应用+事件；写库错误绝不把已发当未发。
+                appliedByJob[jobId] = {
                   jobName,
                   company: job.company || '',
                   city: job.city || '',
-                  salary: job.salary ?? job.salaryDesc ?? '',
+                  stage,
                   at: new Date().toISOString(),
-                  stage: status === 'sent' ? 'greeted' : 'uncertain',
                 };
-                await mkdir(DATA_DIR, { recursive: true });
-                await writeFile(LEDGER_PATH, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
-                log(`  台账已更新：${LEDGER_PATH}`);
+                const appliedCompany = String(job.company || '').trim();
+                if (appliedCompany && !appliedCompanies.has(appliedCompany)) {
+                  appliedCompanies.set(appliedCompany, { jobId, ...appliedByJob[jobId] });
+                }
+                try {
+                  recordApplication(jobId, stage, note, { job });
+                  log('  台账已更新：SQLite');
+                } catch (error) {
+                  appliedByJob[jobId].pending = true;
+                  const originalNote = note;
+                  note = `${originalNote}；写库失败，待人工核实：${error.message}`;
+                  process.exitCode = 1;
+                  fatal = { code: 'LEDGER_WRITE_FAILED', message: error.message };
+                  try {
+                    appendPending(jobId, job, status, stage, originalNote, error);
+                  } catch (journalError) {
+                    // 证据无法持久化时立即中止，当前发送状态仍保留在结果中。
+                    fatal = { code: 'PENDING_LEDGER_FAILED', message: journalError.message };
+                  }
+                  console.error(`  ${note}（不会自动重发）`);
+                }
               } else {
                 log('  ⚠️ 发送结果不确定，未写入台账（可人工核实后重跑该岗）');
               }
@@ -559,6 +627,7 @@ async function main() {
       if (status === 'sent' || status === 'uncertain') sentCount += 1;
       records.push({ jobId, jobName, company: job.company || '', status, note });
       log(`  状态：${status}${note ? `（${note}）` : ''}`);
+      if (fatal) break; // 已发送但写库/留证失败，停止后续发送，保留原 status。
 
       if (processed < maxPerRun && sentCount < maxPerRun && index < jobs.length - 1 && status !== 'skipped-ledger') {
         const gap = rand(Number(gapMs[0]) || 8000, Number(gapMs[1]) || 14000);
@@ -582,6 +651,9 @@ async function main() {
       process.exitCode = 1;
     }
     await close();
+  }
+  } finally {
+    closeDb(); // 含 Edge/CDP 连接失败与离线检查的所有退出路径。
   }
 }
 

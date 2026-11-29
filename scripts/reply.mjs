@@ -21,7 +21,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { openDb, closeDb, exportJson, recordApplication, hasResumeSent, DATA_DIR } from './db.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   connectCDP,
@@ -43,8 +43,7 @@ import { ensureEdge } from './session.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 const SKILL_DIR  = path.resolve(__dirname, '..');
-const DATA_DIR   = path.join(os.homedir(), '.boss-apply');
-const LEDGER     = path.join(DATA_DIR, 'ledger.json');
+const PENDING_PATH = path.join(DATA_DIR, 'out', 'pending-ledger.jsonl');
 // 个人画像优先读数据目录（用户可改），不存在再回退代码目录模板。
 const PROFILE    = fs.existsSync(path.join(DATA_DIR, 'profile.json'))
   ? path.join(DATA_DIR, 'profile.json')
@@ -70,12 +69,6 @@ function readJson(p, fallback) {
     warn(`读取 JSON 失败 ${p}: ${e.message}`);
     return fallback;
   }
-}
-function writeJson(p, obj) {
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const tmp = p + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
-  fs.renameSync(tmp, p);
 }
 
 function parseArgs(argv) {
@@ -121,12 +114,31 @@ async function hitSafety(send) {
 // ─────────────────────────────────────────────────────────────
 // 台账：以 (公司+岗位/HR名) 作为 key，粗粒度匹配；简历去重
 // ─────────────────────────────────────────────────────────────
-function loadLedger() {
-  const l = readJson(LEDGER, { applied: {} });
-  if (!l.applied || typeof l.applied !== 'object') l.applied = {};
-  return l;
+export function loadLedger() {
+  const ledger = exportJson(); // 无参只返回DB结构（含累计resumeAt），绝不读写JSON快照。
+  if (fs.existsSync(PENDING_PATH)) {
+    for (const line of fs.readFileSync(PENDING_PATH, 'utf8').split(/\r?\n/).filter(Boolean)) {
+      const record = JSON.parse(line);
+      if (!record.jobId || !record.stage) throw new Error('待核实台账日志结构无效');
+      const previous = ledger.applied[record.jobId] || {};
+      ledger.applied[record.jobId] = { ...previous, ...record.job, stage: record.stage, resumeAt: record.stage === 'resume_sent' ? record.at : previous.resumeAt, pending: true };
+    }
+  }
+  return ledger;
 }
-function saveLedger(l) { writeJson(LEDGER, l); }
+
+export function resumeWasSent(jobId, rec) {
+  return Boolean(rec?.resumeAt || rec?.pending || hasResumeSent(jobId));
+}
+
+function saveLedger(jobId, job, note) {
+  recordApplication(jobId, 'resume_sent', note, { job });
+}
+
+function appendPending(jobId, job, note, error) {
+  fs.mkdirSync(path.dirname(PENDING_PATH), { recursive: true });
+  fs.appendFileSync(PENDING_PATH, `${JSON.stringify({ at: new Date().toISOString(), source: 'reply.mjs', jobId, job, status: 'sent', stage: 'resume_sent', note, error: error.message, action: 'manual-review-no-auto-resend' })}\n`, 'utf8');
+}
 
 // 在台账里找"该会话对应岗位"的条目
 // 优先用会话里抽到的岗位名匹配 jobName；退化用公司名包含匹配
@@ -325,7 +337,7 @@ async function handleConversation(send, convo, ledger, profile, dryRun) {
 
   // c. 台账去重
   const hit = findLedgerEntry(ledger, convo);
-  if (hit && hit.rec.stage === 'resume_sent') {
+  if (hit && resumeWasSent(hit.jobId, hit.rec)) {
     log(`  台账显示该岗位已发过简历（jobId=${hit.jobId}），跳过。`);
     return { handled: false, reason: 'already-sent' };
   }
@@ -507,7 +519,20 @@ async function handleConversation(send, convo, ledger, profile, dryRun) {
       source: 'reply.mjs',
     };
   }
-  saveLedger(ledger);
+  const jobId = hit?.jobId || `chat:${convo.name || 'unknown'}:${convo.jobTitle || ''}`.replace(/\s+/g, '_');
+  const rec = ledger.applied[jobId]; // 上面的内存发送证据必须先于写库保存。
+  const job = { ...rec, jobId };
+  const note = 'reply.mjs 已验证右侧附件消息';
+  try {
+    saveLedger(jobId, job, note);
+  } catch (error) {
+    rec.pending = true;
+    warn(`  附件已确认发出，但写库失败：${error.message}；禁止自动重发，待人工核实。`);
+    try { appendPending(jobId, job, note, error); }
+    catch (journalError) { warn(`  待核实证据写入也失败：${journalError.message}`); }
+    process.exitCode = 1;
+    return { handled: true, stop: true, reason: 'sent-ledger-failed' };
+  }
   log(`  台账已更新 stage=resume_sent。`);
   return { handled: true };
 }
@@ -543,6 +568,7 @@ async function runOnce(send, profile, opts) {
     try {
       const r = await handleConversation(send, c, ledger, profile, opts.dryRun);
       if (r.handled) processed++;
+      if (r.stop) return { stop: true, processed, reason: r.reason };
     } catch (e) {
       warn(`处理会话「${c.name}」出错：${e.message}`);
     }
@@ -558,16 +584,23 @@ async function runOnce(send, profile, opts) {
 // ─────────────────────────────────────────────────────────────
 async function main() {
   const args = parseArgs(process.argv);
+  openDb(); // 先保护/迁移旧JSON，任何数据库错误都必须早于浏览器操作。
+  let close;
+  try {
+  loadLedger(); // 同时验证独立待核实日志，损坏证据不得静默绕过。
   const profile = readJson(PROFILE, null);
   if (!profile || !profile.resumePath) {
     console.error(`[reply] 读取 profile 失败或缺 resumePath：${PROFILE}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   log(`连接 CDP 端口 ${args.port}…`);
   // 自动拉起专用 Edge（~/.boss-apply/edge-profile），靠 cookie 备份恢复登录态。
   await ensureEdge({ port: args.port });
-  const { send, close } = await connectCDP(args.port);
+  const connection = await connectCDP(args.port);
+  const send = connection.send;
+  close = connection.close;
 
   let exitCode = 0;
   try {
@@ -599,10 +632,13 @@ async function main() {
   } catch (e) {
     console.error('[reply] 运行异常：', e);
     exitCode = exitCode || 1;
-  } finally {
-    try { close && close(); } catch {}
   }
-  process.exitCode = exitCode;
+  process.exitCode = process.exitCode || exitCode;
+  } finally {
+    try { if (close) await close(); } finally { closeDb(); }
+  }
 }
 
-main().catch(e => { console.error('[reply] 顶层异常：', e); process.exitCode = 1; });
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch(e => { console.error('[reply] 顶层异常：', e); process.exitCode = 1; });
+}
