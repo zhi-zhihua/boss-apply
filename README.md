@@ -54,18 +54,27 @@ boss-apply/
 
 ## 首次准备（只做一次）
 
-### 1. 启动带调试端口的 Edge（带登录态）
+### 1. 登录态固定（之后永久免登录）
 
-日常 Edge 在运行时，不能对同一 profile 再开调试端口，需先完全退出再用原 profile 启动：
+本 skill 使用**专用浏览器 profile** `~/.boss-apply/edge-profile`，与日常 Edge 完全隔离，互不干扰。
+登录成功后 cookie 会自动备份到 `~/.boss-apply/cookies.json`，每次运行前自动回填。
+
+首次跑一次登录助手，**扫码一次即可，之后都不用再登录**：
 
 ```powershell
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
-& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" `
-  --remote-debugging-port=9222 `
-  --user-data-dir="$env:LOCALAPPDATA\Microsoft\Edge\User Data"
+node scripts/login.mjs            # 启动专用浏览器并等待扫码，成功后自动备份登录态
+node scripts/login.mjs --status   # 查看当前登录态与 cookie 备份信息
+node scripts/login.mjs --timeout 300
 ```
 
-> ⚠️ 这会关掉你开着的 Edge。也可以用独立 profile 登录一次 BOSS，不影响日常浏览器。
+日常投递**不需要手动启动浏览器**：`search.mjs` / `apply.mjs` / `reply.mjs` 会自动拉起专用 Edge
+并回填 cookie，正常情况下你什么都不用做。
+
+> ⚠️ BOSS 平台可能强制会话失效（安全策略），届时重跑 `node scripts/login.mjs` 补登一次即可。
+> 这是平台行为，任何本地手段都无法绕过。
+
+**从已有登录态迁移**（不想再扫码）：先用带调试端口的 Edge 打开你已登录的日常 profile，
+跑一次脚本让它备份 cookie，再切到专用 profile 即可（本 skill 的 `checkLogin` 会自动完成备份与回填）。
 
 ### 2. 建画像
 

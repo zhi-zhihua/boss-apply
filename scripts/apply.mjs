@@ -19,6 +19,7 @@ import {
   sleep,
   rand,
 } from './cdp.mjs';
+import { ensureEdge } from './session.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = join(homedir(), '.boss-apply');
@@ -362,6 +363,8 @@ async function locateChatInput(send, job) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  // 自动拉起专用 Edge（~/.boss-apply/edge-profile），并靠 cookie 备份恢复登录态，用户无需手动登录。
+  await ensureEdge({ port: options.port });
   const { send, close } = await connectCDP(options.port);
   const summary = {};
   const records = [];

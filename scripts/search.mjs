@@ -1,4 +1,5 @@
 import { connectCDP, evaluate, gotoPage, checkLogin, sleep, rand } from './cdp.mjs';
+import { ensureEdge } from './session.mjs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -273,6 +274,8 @@ async function main() {
     if (!cityCodes[city]) throw new Error(`未找到城市代码：${city}`);
   }
 
+  // 自动拉起专用 Edge（~/.boss-apply/edge-profile），靠 cookie 备份恢复登录态。
+  await ensureEdge({ port: options.port });
   const { send, close } = await connectCDP(options.port);
   try {
     const login = await checkLogin(send);

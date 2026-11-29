@@ -12,6 +12,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { restoreCookies, saveCookies } from './session.mjs';
 
 export const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 export const rand = (a, b) => a + Math.random() * (b - a);
@@ -173,12 +174,24 @@ export async function uploadFiles(send, selector, absPaths) {
   await send('DOM.setFileInputFiles', { files: absPaths, nodeId });
 }
 
-/** 登录预检：开首页看是否出现登录/扫码入口或跳转到登录页。 */
+/**
+ * 登录预检（带登录态持久化）：
+ *  1) 先用本地 cookies.json 回填 cookie（profile 被清也能救回来）；
+ *  2) 开首页判断是否已登录；
+ *  3) 已登录则把最新 cookie 备份到本地，供下次恢复。
+ */
 export async function checkLogin(send) {
+  // 1) 恢复备份的 cookie（失败不阻断，仅忽略）
+  let restored = 0;
+  try {
+    const r = await restoreCookies(send);
+    restored = r.restored || 0;
+  } catch { /* cookie 恢复失败不影响后续判断 */ }
+
   try {
     await gotoPage(send, 'https://www.zhipin.com/', { minLen: 200, timeoutMs: 20000 });
   } catch (e) {
-    return { loggedIn: false, url: '', reason: e.message };
+    return { loggedIn: false, url: '', reason: e.message, restored };
   }
   const raw = await evaluate(send, `JSON.stringify({
     url: location.href,
@@ -186,5 +199,15 @@ export async function checkLogin(send) {
       && !/我的|消息|简历/.test(document.body ? document.body.innerText : '')
   })`);
   const r = JSON.parse(raw);
-  return { loggedIn: !r.needLogin && !/login/.test(r.url), url: r.url };
+  const loggedIn = !r.needLogin && !/login/.test(r.url);
+
+  // 3) 已登录 → 刷新 cookie 备份
+  let saved = 0;
+  if (loggedIn) {
+    try {
+      const s = await saveCookies(send);
+      saved = s.saved || 0;
+    } catch { /* 备份失败不影响本次投递 */ }
+  }
+  return { loggedIn, url: r.url, restored, saved };
 }

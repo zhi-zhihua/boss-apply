@@ -17,19 +17,30 @@ description: 在 BOSS直聘 上自动求职投递——按长沙/深圳/广州�
 - 命中 `/security-check`、滑块、账号异常 → **立即停止，交用户人工接管**。
 
 ## 首次准备（只做一次）
-1. **登录态**：BOSS直聘必须在带调试端口的 Edge 里登录过。若日常 Edge 已在运行，需先完全退出再用原 profile 启动：
-   ```powershell
-   Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
-   & "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" `
-     --remote-debugging-port=9222 `
-     --user-data-dir="$env:LOCALAPPDATA\Microsoft\Edge\User Data"
-   ```
-   > 这会关掉用户开着的 Edge，**事先告知用户**。或用独立 profile 登录一次 BOSS。
-2. **画像落盘**：把 `assets/profile.json` 复制到 `~/.boss-apply/profile.json`，确认 `resumePath` 指向真实简历 PDF。
-   ```powershell
-   New-Item -ItemType Directory -Force "$env:USERPROFILE\.boss-apply" | Out-Null
-   Copy-Item "<skill>\assets\profile.json" "$env:USERPROFILE\.boss-apply\profile.json" -Force
-   ```
+
+### 1. 登录态固定（之后永久免登录）
+本 skill 使用**专用浏览器 profile** `~/.boss-apply/edge-profile`，与日常 Edge 完全隔离；
+登录成功后 cookie 自动备份到 `~/.boss-apply/cookies.json`，每次运行前自动回填。
+
+首次只需跑一次登录助手（扫码一次即可，之后都不用再登录）：
+```powershell
+node scripts/login.mjs            # 启动专用浏览器并等待扫码，成功后自动备份登录态
+node scripts/login.mjs --status   # 随时查看登录态与备份信息
+node scripts/login.mjs --timeout 300
+```
+
+**日常投递无需手动启动浏览器**：`search.mjs` / `apply.mjs` / `reply.mjs` 会自动拉起专用 Edge
+并回填 cookie，正常情况下你什么都不用做。
+
+> ⚠️ BOSS 平台可能强制会话失效（安全策略），届时重跑 `node scripts/login.mjs` 补登一次即可。
+> 这属于平台行为，任何本地手段都无法绕过。
+
+### 2. 画像落盘
+把 `assets/profile.json` 复制到 `~/.boss-apply/profile.json`，确认 `resumePath` 指向真实简历 PDF。
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.boss-apply" | Out-Null
+Copy-Item "<skill>\assets\profile.json" "$env:USERPROFILE\.boss-apply\profile.json" -Force
+```
 
 ## 使用流程
 
@@ -70,13 +81,15 @@ node scripts/reply.mjs --interval 60   # 每 60s 轮询
 ## 文件结构
 | 路径 | 作用 |
 |---|---|
-| `scripts/cdp.mjs` | CDP 底座：连接/拟人点击/insertText/附件上传/登录预检/安全校验 |
+| `scripts/session.mjs` | **登录态持久化**：专用 profile 管理 / 自动拉起 Edge / cookie 备份与回填 |
+| `scripts/login.mjs` | **一次性登录助手**：扫码一次后永久免登录，`--status` 查看状态 |
+| `scripts/cdp.mjs` | CDP 底座：连接/拟人点击/insertText/附件上传/登录预检（含自动恢复+备份 cookie）/安全校验 |
 | `scripts/search.mjs` | 三城搜索 + base 双重确认 + 详情提取 |
 | `scripts/apply.mjs` | 打招呼 + 按 JD 生成自我介绍 + 发送验证 + 台账 |
 | `scripts/reply.mjs` | 回复监测 + 发附件简历 |
 | `assets/profile.example.json` | 画像模板（真实画像在 `~/.boss-apply/profile.json`，含教育/实习 highlights/技能证书/简历路径/节奏，不上传） |
 | `assets/city_codes.json` | 城市代码（长沙101250100/深圳101280600/广州101280100） |
-| `~/.boss-apply/` | 个人数据：profile.json、ledger.json、out/ |
+| `~/.boss-apply/` | 个人数据：profile.json、ledger.json、cookies.json、out/、edge-profile/（专用浏览器配置，勿删） |
 
 ## 给 agent 的协作规则
 - **不要编造经历**：自我介绍只能用 profile.highlights 里的真实经历；JD 不相关就用通用介绍，不硬凑。

@@ -35,6 +35,7 @@ import {
   sleep,
   rand,
 } from './cdp.mjs';
+import { ensureEdge } from './session.mjs';
 
 // ─────────────────────────────────────────────────────────────
 // 路径与配置
@@ -564,6 +565,8 @@ async function main() {
   }
 
   log(`连接 CDP 端口 ${args.port}…`);
+  // 自动拉起专用 Edge（~/.boss-apply/edge-profile），靠 cookie 备份恢复登录态。
+  await ensureEdge({ port: args.port });
   const { send, close } = await connectCDP(args.port);
 
   let exitCode = 0;
