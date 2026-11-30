@@ -22,6 +22,8 @@ async function readProfile() {
   return JSON.parse(await readFile(file, 'utf8'));
 }
 const SECURITY_PATH = /\/(?:security-check|verify-slider)(?:[/?#]|$)/;
+// 薪资格式（Node 侧用于详情/列表薪资合并时的合理性校验）。
+const SALARY_PATTERN = /(?:\d+(?:\.\d+)?\s*[-~–—至]\s*\d+(?:\.\d+)?\s*[KkＫｋ](?:\s*[·•]\s*\d+\s*薪)?|\d+\s*[-~–—至]\s*\d+\s*元\s*\/\s*(?:月|天|时)|薪资面议)/;
 
 // 将浏览器端 DOM 抓取逻辑转成字符串，保持 evaluate 的 returnByValue 用法。
 const browserFunction = (fn, ...args) => `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg)).join(',')})`;
@@ -138,8 +140,18 @@ const scrapeDetail = async ({ timeoutMs }) => {
   const text = (document.body && document.body.innerText) || '';
   const lines = text.split('\n').map((line) => normalize(line)).filter(Boolean);
   const salaryPattern = /(?:\d+(?:\.\d+)?\s*[-~–—至]\s*\d+(?:\.\d+)?\s*[KkＫｋ](?:\s*[·•]\s*\d+\s*薪)?|\d+\s*[-~–—至]\s*\d+\s*元\s*\/\s*(?:月|天|时)|薪资面议)/;
-  let salaryDesc = firstText(['.salary', '.job-salary', '.info-primary .salary', '[class*="salary"]']);
-  if (!salaryPattern.test(salaryDesc)) salaryDesc = lines.find((line) => salaryPattern.test(line) && line.length < 100) || salaryDesc;
+  let salaryDesc = firstText(['.salary', '.job-salary', '.info-primary .salary', '.job-banner .salary']);
+  // 合理性校验：[class*="salary"] 会命中包含岗位标题的包裹层（salary == jobName 污染），
+  // 类名文本必须匹配薪资格式才可用；行兜底只截取薪资片段，两者都失败则留空回退列表页值。
+  if (!salaryPattern.test(salaryDesc)) {
+    const m = firstText(['[class*="salary"]']).match(salaryPattern);
+    if (m) salaryDesc = m[0];
+  }
+  if (!salaryPattern.test(salaryDesc)) {
+    const line = lines.find((line) => salaryPattern.test(line) && line.length < 100);
+    const m = line ? line.match(salaryPattern) : null;
+    salaryDesc = m ? m[0] : '';
+  }
   let address = firstText(['.location-address', '.job-location .location-address', '[class*="location-address"]']);
   if (!address) {
     const anchor = lines.findIndex((line) => /^(?:工作地址|工作地点|职位地址|地址)[:：]?$/.test(line));
@@ -165,17 +177,34 @@ const scrapeDetail = async ({ timeoutMs }) => {
       jd = collected.join('\n');
     }
   }
-  const company = firstText([
-    '.company-info .name',
-    '.job-detail .company-name',
-    '.company-name',
+  // 公司名：仅接受带 /gongsi/ 链接或明确公司容器的文本；类名兜底必须通过下述校验。
+  // 已知坑：详情页岗位标题容器（.job-banner .info-primary .name）同样命中泛化的 .name/.company-name
+  // 类选择器，盲取“第一个非空”会把岗位名塞进 company（company == jobName 污染，pitfalls.md 有记录）。
+  //  1) 优先带公司链接的选择器（href 含 /gongsi/ 才可信），按特异性逐一取第一个通过校验的非空值；
+  //  2) 纯类名兜底的文本不得等于岗位标题、不得匹配薪资格式、不得是地址/导航噪声，
+  //     且需含“公司/集团/科技”等词或为纯 ASCII 品牌名，否则返回空——宁缺勿错。
+  // 注意：companyNoise 必须先声明再使用（const 有 TDZ，顺序错误会在浏览器里抛 ReferenceError）。
+  const companyNoise = /^(查看全部|更多|展开|收起|详情|首页|登录|注册|APP|下载|客服|反馈|关于|帮助|职级|职位|查看)$/;
+  const jobTitle = firstText(['.job-banner .name', '.info-primary .name', '.job-banner [class*="job-name"]', 'h1']);
+  const companyOk = (text) => !!text
+    && (!jobTitle || text !== jobTitle)
+    && !salaryPattern.test(text)
+    && !/^(?:工作地址|工作地点|职位地址|地址)/.test(text)
+    && !companyNoise.test(text);
+  const gongsiCompany = firstText([
     '.company-info a[href*="/gongsi/"]',
     '.job-detail a[href*="/gongsi/"]',
     '.job-primary a[href*="/gongsi/"]',
     '.info-company a[href*="/gongsi/"]',
-    '.company-info a',
-    '.company-name a',
+    'a[href*="/gongsi/"]',
   ]);
+  let company = companyOk(gongsiCompany) ? gongsiCompany : '';
+  if (!company) {
+    const loose = firstText(['.company-info .name', '.job-banner .company-name', '.job-detail .company-name', '.company-name', '.company-info', '.info-company']);
+    const looksCompany = /(公司|集团|科技|网络|信息|技术|有限|工作室|商行|厂|部|中心)$/.test(loose)
+      || /^[A-Za-z][A-Za-z0-9 &.\-]{1,49}$/.test(loose);
+    if (looksCompany && companyOk(loose)) company = loose;
+  }
   // 经验/学历常与薪资同一行；用正则抽取，保留“经验不限”“应届”“学历不限”。
   const findExperience = () => {
     const nodeText = firstText(['.job-requirements', '.info-primary p', '.job-primary .info-primary p']);
@@ -357,9 +386,31 @@ async function main() {
           confirmed.push({
             jobId: job.jobId,
             jobName: job.jobName,
-            // 详情页公司名优先；抓不到才回退列表页，且始终保留 company 键。
-            company: String(detail.company || job.company || ''),
-            salaryDesc: detail.salaryDesc || job.salaryDesc,
+            // 合理性校验：详情页 company 与岗位名相同（选择器误命中标题容器）或为空 →
+            // 不覆盖列表页已抓到的公司名并打日志；两边都不可信时留空，绝不拿 jobName/地址冒充公司名。
+            company: (() => {
+              const detailCompany = String(detail.company || '').trim();
+              const listCompany = String(job.company || '').trim();
+              const jobName = String(job.jobName || '').trim();
+              if (detailCompany && detailCompany !== jobName) return detailCompany;
+              if (detailCompany === jobName) {
+                console.log(`[${city}] 详情页 company 命中岗位标题容器（== jobName），保留列表页公司名：${listCompany || '（空）'}`);
+              }
+              // 详情无效（==jobName 或为空）都回退列表页，与 salary 守卫对称；列表页同样无效则留空。
+              if (listCompany && listCompany !== jobName) return listCompany;
+              return '';
+            })(),
+            // 详情页薪资必须匹配薪资格式且 != jobName 才可用，否则保留列表页值（防 salary == jobName 变体）。
+            salaryDesc: (() => {
+              const detailSalary = String(detail.salaryDesc || '').trim();
+              const listSalary = String(job.salaryDesc || '').trim();
+              const jobName = String(job.jobName || '').trim();
+              if (detailSalary && detailSalary !== jobName && SALARY_PATTERN.test(detailSalary)) return detailSalary;
+              if (detailSalary) {
+                console.log(`[${city}] 详情页 salaryDesc 未通过校验（${detailSalary}），保留列表页薪资：${listSalary || '（空）'}`);
+              }
+              return listSalary;
+            })(),
             city,
             location: job.location,
             address: detail.address || '',
