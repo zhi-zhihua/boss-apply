@@ -4,7 +4,9 @@
  * 反爬硬约束（违反会被 BOSS 清空页面/风控）：
  *  - 只用 Page / Runtime / Input / DOM 四个域；
  *  - 禁止 Debugger、isolated worlds、任何 MCP browser 桥；
- *  - 点击必须真实坐标 Input.dispatchMouseEvent（js el.click() 对发送按钮无效）；
+ *  - 点击方式按控件分裂：普通链接用 JS el.click()；旧版 .btn-send 用真实坐标
+ *    Input.dispatchMouseEvent（JS click 无效）；新版 .send-message / 弹窗 .btn btn-sure 用 JS click（坐标无效）。
+ *    改动前必须实测，详见 references/pitfalls.md 的点击矩阵；
  *  - contenteditable 输入用 Input.insertText（dispatchKeyEvent char 对 contenteditable 无效）。
  *
  * 运行环境：Windows + 本机 Microsoft Edge（--remote-debugging-port=9222），Node ≥ 22。

@@ -11,8 +11,8 @@ description: 在 BOSS直聘 上自动求职投递——按长沙/深圳/广州�
 
 ## 反爬红线（违反会被风控/清空页面）
 - 只用 Page / Runtime / Input / DOM 四个 CDP 域；**禁止** Debugger、isolated worlds、MCP browser 桥。
-- 点击必须真实坐标 `Input.dispatchMouseEvent`；发送按钮 `el.click()` 不触发。
-- contenteditable 输入用 `Input.insertText`；发送用 Enter。
+- **点击方式按控件分裂，不要套用统一规则**：普通链接/`a[redirect-url]` 用 JS `el.click()`；旧版 `.btn-send` 用真实坐标 `Input.dispatchMouseEvent`；新版 `.send-message`、弹窗 `.btn.btn-sure`（「继续沟通」）用 JS `el.click()`。改点击方式前先单岗实测，完整矩阵见 `references/pitfalls.md`。
+- contenteditable 输入用 `Input.insertText`；发送优先点发送按钮，Enter 仅作兜底（BOSS 新版 Enter 不发送）。
 - **串行**，每岗间隔 8–14s，单批 ≤ 20 个，**不并发、不连投、不刷量**。
 - 命中 `/security-check`、滑块、账号异常 → **立即停止，交用户人工接管**。
 
@@ -68,6 +68,8 @@ node scripts/apply.mjs --input ~/.boss-apply/out/长沙-质量管理.json --limi
   - 第 1 段 打招呼：简短一句表达兴趣。
   - 第 2 段 自我介绍：按 JD 关键词从 `profile.highlights` 匹配最相关经历（≤2 条）+ 教育背景 + 技能证书，≤200 字。
 - 已沟通过的、已下架的跳过；写入台账去重。
+- 详情页显示「继续沟通」但台账无记录时，默认判为 `skipped-contacted` 跳过（防止台账缺失导致重复打招呼）；
+  若确知只是默认招呼已发、定制文案未发出，加 `--allow-contacted` 补发。
 - `--dry` 先演练不真实发。
 
 ### 第 3 步：回复监测 + 发附件简历

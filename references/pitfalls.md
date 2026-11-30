@@ -5,9 +5,18 @@
 - **命中 `/security-check`、`/verify-slider`、滑块、账号异常 → 立即停止，人工接管**，不要尝试自动绕过。
 
 ## 点击 / 输入
-- **btn-send（发送按钮）用 js `el.click()` 不触发**，必须真实坐标 `Input.dispatchMouseEvent`。
+- **点击方式按控件分裂，不存在"统一用坐标"或"统一用 JS click"**（踩过两次反向坑）：
+  | 控件 | 有效方式 | 证据 |
+  |---|---|---|
+  | 普通链接 / `a[redirect-url]`（立即沟通入口） | JS `el.click()` | 坐标常点偏 |
+  | **旧版 `.btn-send`**（发送） | 真实坐标 `Input.dispatchMouseEvent` | JS `el.click()` 不触发 |
+  | **新版 `.send-message`**（弹窗发送） | JS `el.click()` | 坐标无效 |
+  | **`.btn.btn-sure`**（「已向BOSS发送消息」弹窗的「继续沟通」） | JS `el.click()` | 2026-11 实测：坐标点击后弹窗不消失→15s 超时→error；JS click 约 3s 进入聊天页 |
+  > 改点击方式前必须先单岗实测确认生效（`--dry` 只验证选岗与文案，**不点击不发送**，无法验证点击），不要凭文档推断。
+- **弹窗按钮不能用 `querySelector('.btn.btn-sure')` 取第一个**：会命中背景页控件。必须遍历候选，按「文本匹配 + 可见 + 在弹窗容器内」三重筛选。
+- **JS 点击后页面会跳转，此时 `Runtime.evaluate` 会抛 `Execution context was destroyed`**：这是正常中间态，必须捕获并继续轮询，否则会把成功跳转误记成 error（详见 `apply.mjs` `isNavigationError`）。
 - **contenteditable 聊天框用 `Input.insertText`**；`dispatchKeyEvent{type:'char'}` 对 contenteditable 无效。
-- 换行用 **Ctrl+Enter**（BOSS 的换行快捷键），发送用 Enter。
+- 换行用 **Ctrl+Enter**（BOSS 的换行快捷键）；发送优先点发送按钮，Enter 仅作兜底（新版 Enter 不发送）。
 
 ## 打招呼 / 发送验证
 - **点「立即沟通」时 BOSS 会自动发一条平台默认招呼语，撤不回**，自定义文案会作为第二条到达。若用户只想发一条，去 BOSS 设置里关掉"自动打招呼语"。**首次投递前必须告知用户这一点。**

@@ -12,7 +12,7 @@
 | 👋 自动打招呼 | 点「立即沟通」，发一条简短招呼 |
 | ✍️ 按 JD 定制自我介绍 | **每个岗位的自我介绍都不同**——agent 读 JD 后从你的真实经历里挑最贴合的点写，不是固定模板拼接 |
 | 📎 回复后发简历 | 监测到 HR 回复后，自动把简历 PDF 作为附件发过去 |
-| 🛡️ 反爬保护 | 只用安全 CDP 域、拟人真实坐标点击、串行节奏、命中安全校验立即人工接管 |
+| 🛡️ 反爬保护 | 只用安全 CDP 域、按控件选择正确点击方式、串行节奏、命中安全校验立即人工接管 |
 | 📒 投递台账 | 已投/已发简历去重，跨批次不重复 |
 
 ## 工作原理
@@ -20,7 +20,7 @@
 不依赖 Playwright / Puppeteer / 任何 npm 包，也不走 MCP browser 桥（会被 BOSS 反爬识别并清空页面）。
 直接对本机已运行的 Edge 用 CDP，且**只用 Page / Runtime / Input / DOM 四个域**：
 
-- 点击：`Input.dispatchMouseEvent` 真实坐标点击（发送按钮 `el.click()` 不触发）
+- 点击：**按控件分裂**——普通链接用 JS `el.click()`；旧版 `.btn-send` 用 `Input.dispatchMouseEvent` 真实坐标；新版 `.send-message` 与弹窗 `.btn.btn-sure` 用 JS `el.click()`。完整矩阵见 `references/pitfalls.md`
 - 输入：`Input.insertText`（contenteditable 下 `dispatchKeyEvent{char}` 无效）
 - 发送：Enter；换行 Ctrl+Enter
 - 附件：`DOM.setFileInputFiles` 直接设置文件路径，无需系统对话框
@@ -108,6 +108,7 @@ agent 逐岗读 `jd` 字段，从 profile 的真实经历里挑最贴合该岗�
 ```powershell
 node scripts/apply.mjs --input ~/.boss-apply/out/长沙-质量实习生.json --limit 6
 # --dry 先演练不真实发；--start N 断点续跑
+# --allow-contacted 对「详情页显示继续沟通」的岗位补发定制文案（默认跳过，防重复打招呼）
 ```
 
 > ⚠️ 点「立即沟通」会先自动发一条 BOSS 默认招呼（**撤不回**），再发定制自我介绍。首次前告知用户。

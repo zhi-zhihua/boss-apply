@@ -41,11 +41,13 @@ const log = (message) => console.log(`[${new Date().toLocaleTimeString('zh-CN', 
 
 /** 解析命令行；--start 是从 0 开始的数组下标，--limit 限制本次读取的岗位数。 */
 function parseArgs(argv) {
-  const options = { input: '', limit: Infinity, start: 0, dry: false, ledgerCheck: false, retryUncertain: false, port: 9222 };
+  const options = { input: '', limit: Infinity, start: 0, dry: false, ledgerCheck: false, retryUncertain: false, allowContacted: false, port: 9222 };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--ledger-check') { options.ledgerCheck = true; continue; }
     if (arg === '--retry-uncertain') { options.retryUncertain = true; continue; }
+    // 允许对「详情页显示继续沟通」的岗位补发定制文案（用于当天失败需补发的场景）。
+    if (arg === '--allow-contacted') { options.allowContacted = true; continue; }
     if (arg === '--dry') {
       options.dry = true;
       continue;
@@ -235,38 +237,83 @@ async function waitForPopupChat(send, maxMs = 6000) {
 async function waitForChatReady(send, maxMs = 15000) {
   const deadline = Date.now() + maxMs;
   let dialogClicked = 0;
+  // 导航期（JS 点击后跳 /web/geek/chat）Runtime.evaluate 可能抛 “Execution context was destroyed”，
+  // 这属于正常跳转中间态，必须当作“还在加载”继续轮询，否则会把成功跳转误记成 error。
+  const isNavigationError = (error) => /context|destroyed|Cannot find context|navigation|Target closed/i.test(String(error && error.message || ''));
   while (Date.now() < deadline) {
-    const st = await evaluate(send, `(() => {
-      const ta = !!document.querySelector('textarea.input-area');
-      const ci = (() => {
-        const e = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
-        if (!e) return false;
-        const r = e.getBoundingClientRect();
-        return r.width > 4 && r.height > 0;
-      })();
-      // 只在弹窗容器（fixed 定位）内找「继续沟通」，避免点到背景页面同名按钮。
-      let dlgBtn = null;
-      const body = document.body ? document.body.innerText : '';
-      if (body.includes('已向BOSS发送消息')) {
-        for (const el of document.querySelectorAll('a,button,div,span')) {
-          if ((el.textContent || '').trim() !== '继续沟通') continue;
-          const r = el.getBoundingClientRect();
-          if (r.width <= 20 || r.height <= 10) continue;
-          let p = el, inFixed = false;
-          while (p && p !== document.body) {
-            if (getComputedStyle(p).position === 'fixed') { inFixed = true; break; }
-            p = p.parentElement;
+    let st;
+    try {
+      st = await evaluate(send, `(() => {
+        const ta = !!document.querySelector('textarea.input-area');
+        const ci = (() => {
+          const e = document.querySelector('.chat-input[contenteditable="true"], .chat-input[contenteditable]');
+          if (!e) return false;
+          const r = e.getBoundingClientRect();
+          return r.width > 4 && r.height > 0;
+        })();
+        // 只在弹窗容器（fixed 定位）内找「继续沟通」，避免点到背景页面同名按钮。
+        let dlgBtn = null;
+        const body = document.body ? document.body.innerText : '';
+        if (body.includes('已向BOSS发送消息') || body.includes('已向 BOSS 发送消息')) {
+          for (const el of document.querySelectorAll('a,button,div,span')) {
+            if ((el.textContent || '').replace(/\\s+/g, '') !== '继续沟通') continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 20 || r.height <= 10) continue;
+            let p = el, inFixed = false;
+            while (p && p !== document.body) {
+              if (getComputedStyle(p).position === 'fixed') { inFixed = true; break; }
+              p = p.parentElement;
+            }
+            if (inFixed) { dlgBtn = { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; break; }
           }
-          if (inFixed) { dlgBtn = { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; break; }
         }
-      }
-      return { ta, ci, dlgBtn };
-    })()`);
+        return { ta, ci, dlgBtn };
+      })()`);
+    } catch (error) {
+      if (isNavigationError(error)) { await sleep(400); continue; }
+      throw error;
+    }
     if (st.ci) return { type: 'chat', dialogClicked };
     if (st.ta) return { type: 'popup', dialogClicked };
     if (st.dlgBtn) {
       log('  检测到“已向BOSS发送消息”确认框，点击“继续沟通”');
-      await clickAt(send, st.dlgBtn.x, st.dlgBtn.y);
+      // BOSS 2026-11 起该按钮（.btn.btn-sure）坐标点击无效，必须 JS click——与新版发送按钮同类。
+      // 实测：坐标点击后弹窗不消失、反复重试最终超时；JS click 后约 3s 进入聊天页且 .chat-input 就绪。
+      // 注意：不能用 querySelector 取全局第一个 .btn-sure（可能是背景页控件），
+      // 必须遍历候选并按「文本=继续沟通 + 可见 + 在弹窗容器内」三重筛选。
+      let jsDialogClicked = false;
+      try {
+        jsDialogClicked = await evaluate(send, `(() => {
+          const inDialog = (el) => {
+            let p = el;
+            while (p && p !== document.body) {
+              const cls = String(p.className || '');
+              if (/dialog-wrap|greet-pop|greet-boss-pop|dialog-container|zp-dialog/.test(cls)) return true;
+              if (getComputedStyle(p).position === 'fixed') return true;
+              p = p.parentElement;
+            }
+            return false;
+          };
+          const candidates = [...document.querySelectorAll('.btn.btn-sure, .btn-sure, a, button')];
+          const b = candidates.find((el) => {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 20 || r.height <= 10) return false;
+            if ((el.textContent || '').replace(/\\s+/g, '') !== '继续沟通') return false;
+            return inDialog(el);
+          });
+          if (!b) return false;
+          b.click();
+          return true;
+        })()`);
+      } catch (error) {
+        if (!isNavigationError(error)) throw error;
+        // 点击后已在跳转，按成功处理，交给下一轮轮询确认聊天页。
+        jsDialogClicked = true;
+      }
+      if (!jsDialogClicked) {
+        log('  JS 点击弹窗按钮失败，回退坐标点击');
+        await clickAt(send, st.dlgBtn.x, st.dlgBtn.y);
+      }
       dialogClicked += 1;
       await sleep(rand(1200, 2000));
       continue;
@@ -421,7 +468,7 @@ async function main() {
   const summary = {};
   const records = [];
   let fatal = null;
-  let processed = 0;
+  let scanned = 0;
   let sentCount = 0;
 
   try {
@@ -441,13 +488,20 @@ async function main() {
     if (!Array.isArray(source)) throw new Error('输入 JSON 必须是 search.mjs 产出的岗位数组');
     if (options.retryUncertain) profile.retryUncertain = true;
     const jobs = source.slice(options.start, options.limit === Infinity ? undefined : options.start + options.limit);
-    const maxPerRun = Number(profile.pacing?.maxPerRun) > 0 ? Number(profile.pacing.maxPerRun) : 20;
+    const rawMaxPerRun = Number(profile.pacing?.maxPerRun);
+    const maxPerRun = Number.isFinite(rawMaxPerRun) && rawMaxPerRun > 0 ? Math.floor(rawMaxPerRun) : 20;
+    // 扫描上限只约束"真实打开过详情页"的岗位；纯离线跳过不碰浏览器，不计入且无需间隔。
+    // 必须有限且不小于发送上限，否则可能出现"永远投不满"或退化成无界扫描。
+    const configuredScan = Number(profile.pacing?.maxScanPerRun);
+    const maxScanPerRun = Number.isFinite(configuredScan) && configuredScan >= maxPerRun
+      ? Math.floor(configuredScan)
+      : maxPerRun * 3;
     const gapMs = Array.isArray(profile.pacing?.gapMs) ? profile.pacing.gapMs : [8000, 14000];
-    log(`本次读取 ${jobs.length} 个岗位，单轮最多处理 ${maxPerRun} 个${options.dry ? '（演练模式）' : ''}`);
+    log(`本次读取 ${jobs.length} 个岗位；单轮最多发送 ${maxPerRun} 个、最多访问详情页 ${maxScanPerRun} 个${options.dry ? '（演练模式）' : ''}`);
 
     for (let index = 0; index < jobs.length; index += 1) {
-      if (processed >= maxPerRun || sentCount >= maxPerRun) {
-        log(`已达到 maxPerRun=${maxPerRun}，停止处理后续岗位`);
+      if (scanned >= maxScanPerRun || sentCount >= maxPerRun) {
+        log(`已达到上限（扫描 ${scanned}/${maxScanPerRun}，发送 ${sentCount}/${maxPerRun}），停止处理后续岗位`);
         break;
       }
       const job = jobs[index] || {};
@@ -477,10 +531,15 @@ async function main() {
           if (!button) {
             status = 'no-button';
             note = '未找到“立即沟通”或“继续沟通”按钮';
+          } else if (button.text === '继续沟通' && !options.allowContacted) {
+            // 「继续沟通」= 该岗位此前已发起过沟通；台账里没有记录说明台账缺失（历史数据丢失），
+            // 此时再发一次定制文案会给同一 HR 重复打招呼。默认跳过，只统计不打扰。
+            // 若确知只是当天默认招呼已发、定制文案未发出，可加 --allow-contacted 补发。
+            status = 'skipped-contacted';
+            note = '详情页显示「继续沟通」（此前已联系过，台账缺记录），为避免重复打招呼跳过';
+            log(`  ${note}`);
           } else {
-            // “继续沟通”说明之前点过（可能只发了默认招呼、没发定制文案），
-            // 台账没记 greeted 就继续补发定制自我介绍。
-            if (button.text === '继续沟通') log('  检测到“继续沟通”（此前已发起，补发定制文案）');
+            if (button.text === '继续沟通') log('  详情页显示「继续沟通」；--allow-contacted 已开启，补发定制文案');
             copy = buildMessage(job, profile);
             log(`  将点击“${button.text}” (${Math.round(button.x)}, ${Math.round(button.y)})；招呼 ${Array.from(copy.greeting).length} 字，自我介绍 ${Array.from(copy.introduction).length} 字，匹配经历 ${copy.matchedCount} 条`);
             if (options.dry) {
@@ -623,16 +682,25 @@ async function main() {
       }
 
       if (!status) throw new Error(`岗位 ${jobId} 未产生处理状态`);
-      processed += 1;
+      // 纯离线跳过（不碰浏览器）不计入访问上限；其余状态都真实打开过详情页，必须计入并保持拟人间隔。
+      const offlineSkip = status === 'skipped-ledger' || status === 'skipped-company'
+        || status === 'skipped-uncertain' || status === 'skipped-pending';
+      if (!offlineSkip) scanned += 1;
       if (status === 'sent' || status === 'uncertain') sentCount += 1;
       records.push({ jobId, jobName, company: job.company || '', status, note });
       log(`  状态：${status}${note ? `（${note}）` : ''}`);
       if (fatal) break; // 已发送但写库/留证失败，停止后续发送，保留原 status。
 
-      if (processed < maxPerRun && sentCount < maxPerRun && index < jobs.length - 1 && status !== 'skipped-ledger') {
-        const gap = rand(Number(gapMs[0]) || 8000, Number(gapMs[1]) || 14000);
-        log(`  间隔 ${Math.round(gap / 100) / 10} 秒后继续`);
-        await sleep(gap);
+      if (scanned < maxScanPerRun && sentCount < maxPerRun && index < jobs.length - 1) {
+        if (offlineSkip) {
+          // 未访问页面，无需拟人间隔，仅极小停顿避免日志刷屏。
+          await sleep(rand(150, 400));
+        } else {
+          // 只要打开过详情页（含 skipped-contacted / no-button / error），一律维持 8-14s 拟人节奏。
+          const gap = rand(Number(gapMs[0]) || 8000, Number(gapMs[1]) || 14000);
+          log(`  间隔 ${Math.round(gap / 100) / 10} 秒后继续`);
+          await sleep(gap);
+        }
       }
     }
   } catch (error) {
