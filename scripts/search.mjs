@@ -328,12 +328,32 @@ async function main() {
         const url = `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(options.keyword)}&city=${cityCodes[city]}&page=${page}`;
         console.log(`\n[${city}] 打开列表第 ${page}/${options.pages} 页：${url}`);
         await navigate(send, url, 500, 30000);
+        // BOSS 列表页是异步渲染：navigate 只保证正文出现，职位卡片可能还没渲染出来。
+        // 注意骨架屏阶段可能已有 <a href=/job_detail/> 但文字为空，因此要等到"有链接且链接有文字"。
+        let cardReady = 0;
+        for (let w = 0; w < 20; w += 1) {
+          cardReady = Number(await evaluate(send, `(() => {
+            const links = [...document.querySelectorAll('a[href*="/job_detail/"]')];
+            return links.filter((l) => (l.textContent || '').trim().length > 1).length;
+          })()`)) || 0;
+          if (cardReady > 0) break;
+          await sleep(500);
+        }
+        if (!cardReady) console.log(`[${city}] 列表页 10s 内未渲染出职位卡片（可能该关键词真无结果）`);
         if (!(await ensureNotSecurity(send, `${city}列表第${page}页`))) {
           stopped = true;
           security = true;
           break;
         }
-        const result = await evaluate(send, browserFunction(scrapeCards, city));
+        // 抓取结果若为空，可能是页面仍在补渲染，重试最多 3 次再判定真无结果。
+        let result = await evaluate(send, browserFunction(scrapeCards, city));
+        let items = Array.isArray(result && result.items) ? result.items : [];
+        for (let retry = 0; !items.length && retry < 3; retry += 1) {
+          await sleep(1500);
+          result = await evaluate(send, browserFunction(scrapeCards, city));
+          items = Array.isArray(result && result.items) ? result.items : [];
+          if (items.length) console.log(`[${city}] 第 ${page} 页重试第 ${retry + 1} 次后抓到 ${items.length} 条`);
+        }
         if (!result) throw new Error('列表抓取未返回结果，可能 CDP 已断开');
         if (SECURITY_PATH.test(String(result.href || ''))) {
           console.error('命中安全校验，请人工接管');
@@ -341,7 +361,6 @@ async function main() {
           security = true;
           break;
         }
-        const items = Array.isArray(result.items) ? result.items : [];
         rawCount += items.length;
         console.log(`[${city}] 第 ${page} 页抓到 ${items.length} 条有效卡片（有职位名和 jobId）`);
         for (const item of items) {
