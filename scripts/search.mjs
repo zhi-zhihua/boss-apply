@@ -25,6 +25,53 @@ const SECURITY_PATH = /\/(?:security-check|verify-slider)(?:[/?#]|$)/;
 // 薪资格式（Node 侧用于详情/列表薪资合并时的合理性校验）。
 const SALARY_PATTERN = /(?:\d+(?:\.\d+)?\s*[-~–—至]\s*\d+(?:\.\d+)?\s*[KkＫｋ](?:\s*[·•]\s*\d+\s*薪)?|\d+\s*[-~–—至]\s*\d+\s*元\s*\/\s*(?:月|天|时)|薪资面议)/;
 
+// 岗位性质过滤：BOSS 搜索"质检员/品控"时，工厂直招与劳务中介会占据结果页大半，
+// 这类岗位（包吃住/日结/坐班长白班/计件）与"质量工程/质量体系/QA 管理"方向完全错配，
+// 必须在候选池阶段剔除——否则它们会占满 --limit 名额，把真正的质量岗挤掉。
+// 规则可通过 profile.jobFilter 覆盖，或用 --no-filter 关闭、--require 追加岗位名必需词。
+// 注意：不把"包住""提供宿舍"列为黑名单——正规药企/半导体厂的 QA 岗也常写包住，属福利而非进厂特征。
+const DEFAULT_TITLE_BLOCK = [
+  '包吃住', '当天安排', '不体检', '免体检', '日结', '日/结', '元/时', '元/天', '元/小时',
+  '坐班', '坐岗', '长白班', '急招', '直招', '小时工', '普工', '包装工', '操作工',
+  '临时工', '可短期', '长期短期', '月收入', '拎包入住', '计件',
+  // 工厂招工广告词（实测「爆单！蜘蛛侠玩具质检岗位26/h满18可带手机」这类会漏网）
+  '爆单', '满18', '满16', '可带手机', '空调车间', '日薪', '周结', '月结', '包进',
+  '/h', '/H', '元/h', '元/H', '元/时', '/小时',
+];
+const DEFAULT_COMPANY_BLOCK = ['人力资源', '企业管理', '人才', '劳务', '人力', '外包', '企业服务'];
+
+function buildFilter(profile, options) {
+  if (options.noFilter) return null;
+  const custom = (profile && profile.jobFilter) || {};
+  const titleBlock = Array.isArray(custom.titleBlock) && custom.titleBlock.length
+    ? custom.titleBlock.map(String)
+    : DEFAULT_TITLE_BLOCK;
+  const companyBlock = Array.isArray(custom.companyBlock) && custom.companyBlock.length
+    ? custom.companyBlock.map(String)
+    : DEFAULT_COMPANY_BLOCK;
+  const titleRequire = options.require
+    ? String(options.require).split(/[,，\s]+/).map((word) => word.trim()).filter(Boolean)
+    : [];
+  return { titleBlock, companyBlock, titleRequire };
+}
+
+// 返回空串表示放行；否则返回剔除原因（写进日志，便于用户核对是否误伤）。
+function blockedReason(job, filter) {
+  if (!filter) return '';
+  const title = String(job.jobName || '');
+  const company = String(job.company || '');
+  for (const word of filter.titleBlock) {
+    if (title.includes(word)) return `岗位名含"${word}"`;
+  }
+  for (const word of filter.companyBlock) {
+    if (company.includes(word)) return `公司名含"${word}"`;
+  }
+  if (filter.titleRequire.length && !filter.titleRequire.some((word) => title.includes(word))) {
+    return `岗位名不含必需词(${filter.titleRequire.join('/')})`;
+  }
+  return '';
+}
+
 // 将浏览器端 DOM 抓取逻辑转成字符串，保持 evaluate 的 returnByValue 用法。
 const browserFunction = (fn, ...args) => `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg)).join(',')})`;
 
@@ -248,15 +295,17 @@ async function navigate(send, url, minLen, timeoutMs) {
 }
 
 function parseArgs(argv) {
-  const options = { keyword: '', city: '', limit: 10, pages: 1, port: 9222 };
+  const options = { keyword: '', city: '', limit: 10, pages: 1, port: 9222, noFilter: false, require: '' };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--city' || arg === '--limit' || arg === '--pages' || arg === '--port') {
+    if (arg === '--city' || arg === '--limit' || arg === '--pages' || arg === '--port' || arg === '--require') {
       const value = argv[i + 1];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少参数值`);
       options[arg.slice(2)] = value;
       i += 1;
+    } else if (arg === '--no-filter') {
+      options.noFilter = true;
     } else if (arg === '--help' || arg === '-h') {
       options.help = true;
     } else if (arg.startsWith('--')) {
@@ -283,8 +332,9 @@ function safeKeyword(keyword) {
 }
 
 function printUsage() {
-  console.log('用法：node search.mjs "<关键词>" --city 长沙 --limit 10 --pages 1 [--port 9222]');
+  console.log('用法：node search.mjs "<关键词>" --city 长沙 --limit 10 --pages 1 [--require 质量,品质,QA,QC] [--no-filter] [--port 9222]');
   console.log('city 缺省时遍历 profile.cities（长沙/深圳/广州）；输出目录为 ~/.boss-apply/out/');
+  console.log('默认剔除进厂/劳务岗（包吃住、日结、坐班长白班、人力资源/企业管理类公司等）；--require 追加"岗位名必须含"的词；--no-filter 关闭过滤。');
 }
 
 async function main() {
@@ -314,6 +364,12 @@ async function main() {
       return;
     }
     console.log(`登录检查通过，开始搜索“${options.keyword}”（城市：${cities.join('、')}）`);
+    const filter = buildFilter(profile, options);
+    if (filter) {
+      console.log(`岗位性质过滤已开启：剔除岗位名含 [${filter.titleBlock.join('/')}] 或公司名含 [${filter.companyBlock.join('/')}] 的岗位${filter.titleRequire.length ? `；岗位名必须含 [${filter.titleRequire.join('/')}]` : ''}`);
+    } else {
+      console.log('岗位性质过滤已关闭（--no-filter），列表结果将全部进入候选池');
+    }
 
     let stopped = false;
     for (const city of cities) {
@@ -322,6 +378,8 @@ async function main() {
       const candidates = [];
       let rawCount = 0;
       let cityCount = 0;
+      let filteredCount = 0;
+      const filteredSamples = [];
       let security = false;
 
       for (let page = 1; page <= options.pages; page += 1) {
@@ -367,6 +425,13 @@ async function main() {
           if (!item.jobId || !item.jobName || seen.has(item.jobId)) continue;
           seen.add(item.jobId);
           if (!String(item.location || '').includes(city)) continue;
+          // 先过岗位性质过滤：被剔除的不计入 cityCount、不占 --limit 名额。
+          const reason = blockedReason(item, filter);
+          if (reason) {
+            filteredCount += 1;
+            if (filteredSamples.length < 8) filteredSamples.push(`${item.jobName}（${reason}）`);
+            continue;
+          }
           cityCount += 1;
           candidates.push({ ...item, city });
         }
@@ -377,7 +442,10 @@ async function main() {
 
       // limit 限制进入详情页的岗位数；被 base 过滤的名额不补抓下一页。
       const selected = candidates.slice(0, options.limit);
-      console.log(`[${city}] 列表汇总：抓到 ${rawCount} 条 → 去重且 location 含“${city}” ${cityCount} 条 → 本次检查详情 ${selected.length} 条`);
+      if (filteredCount) {
+        console.log(`[${city}] 岗位性质过滤剔除 ${filteredCount} 条（进厂/劳务类）${filteredSamples.length ? `，例：${filteredSamples.join('；')}` : ''}`);
+      }
+      console.log(`[${city}] 列表汇总：抓到 ${rawCount} 条 → 去重且 location 含“${city}” ${cityCount + filteredCount} 条 → 过滤后 ${cityCount} 条 → 本次检查详情 ${selected.length} 条`);
       const confirmed = [];
       for (let i = 0; i < selected.length; i += 1) {
         const job = selected[i];

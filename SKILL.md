@@ -1,13 +1,13 @@
 ---
 name: boss-apply
-description: 在 BOSS直聘 上自动求职投递——按长沙/深圳/广州搜索岗位、base 地点双重确认、自动打招呼、按 JD 和候选人真实经历生成简短自我介绍、对方回复后自动发送附件简历。用 CDP 驱动本机 Edge，零第三方依赖。当用户说"帮我投BOSS""投简历""跑今天的投递""看有没有人回复我"时使用。需要登录态，命中安全校验立即人工接管。
+description: 在 BOSS直聘 上自动求职投递——按 profile.cities 配置的多城市（当前长沙/深圳/广州/北京/上海/武汉/杭州，可增删）搜索岗位、岗位性质过滤（剔除进厂/劳务岗）、base 地点双重确认、自动打招呼、按 JD 和候选人真实经历生成简短自我介绍、对方回复后自动发送附件简历。用 CDP 驱动本机 Edge，零第三方依赖。当用户说"帮我投BOSS""投简历""跑今天的投递""看有没有人回复我"时使用。需要登录态，命中安全校验立即人工接管。
 ---
 
-# BOSS直聘 自动投递（长沙 / 深圳 / 广州）
+# BOSS直聘 自动投递（多城市，按 profile.cities 配置）
 
-驱动本机 Edge 完成求职闭环：**搜岗 → 确认 base → 打招呼 → 发自我介绍 → 对方回复后发简历**。
+驱动本机 Edge 完成求职闭环：**搜岗（含岗位性质过滤）→ 确认 base → 打招呼 → 发自我介绍 → 对方回复后发简历**。
 
-> 候选人画像在 `~/.boss-apply/profile.json`（含教育背景/实习 highlights/技能证书），换城市/岗位/简历直接改这个文件。
+> 候选人画像在 `~/.boss-apply/profile.json`（含教育背景/实习 highlights/技能证书/目标城市/过滤规则），换城市/岗位/简历直接改这个文件。城市码见 `assets/city_codes.json`（含全国主要城市）。
 
 ## 反爬红线（违反会被风控/清空页面）
 - 只用 Page / Runtime / Input / DOM 四个 CDP 域；**禁止** Debugger、isolated worlds、MCP browser 桥。
@@ -44,13 +44,16 @@ Copy-Item "<skill>\assets\profile.json" "$env:USERPROFILE\.boss-apply\profile.js
 
 ## 使用流程
 
-### 第 1 步：搜索 + base 双重确认
+### 第 1 步：搜索 + 岗位性质过滤 + base 双重确认
 ```
 node scripts/search.mjs "质量管理" --city 长沙 --limit 10 --pages 1
-node scripts/search.mjs "供应链"  --city 深圳 --limit 10
+node scripts/search.mjs "质检员"  --city 深圳 --limit 10 --require 质量,品质,QA,QC,检验
 node scripts/search.mjs "供应链"  --city 广州 --limit 10
 ```
-- 搜索限定城市 → 详情页 `.location-address` 二次确认，**base 不在三城直接剔除**。
+- **岗位性质过滤（默认开启，2026-12-02 加）**：在候选池阶段剔除**进厂/劳务类**岗位——岗位名含「包吃住/当天安排/不体检/日结/元时/坐班/长白班/急招/直招/小时工/普工/包装工/操作工/临时工/计件/爆单/满18/可带手机/`/h`」或公司名含「人力资源/企业管理/人才/劳务/人力/外包」的，一律不进候选池、不占 `--limit` 名额。**这是硬需求**：蓝领关键词的搜索结果是噪声主导的，不过滤就会把工厂普工岗投出去。
+- `--require 质量,品质,QA,QC,检验` 可追加"岗位名必须含"的正向锚点（蓝领类关键词强烈建议加）；`--no-filter` 整体关闭。
+- 过滤后脚本会打印剔除条数与样例，**核对是否误伤正规岗**（"包住/提供宿舍"是正规药企福利，未列入黑名单）。
+- 搜索限定城市 → 详情页 `.location-address` 二次确认，**base 不在目标城市直接剔除**。
 - 产出 `~/.boss-apply/out/<city>-<关键词>.json`，含 jobId/公司/薪资/base/JD。
 - **先把结果读给用户看**（岗位、公司、薪资、base），让用户确认投哪些。
 
