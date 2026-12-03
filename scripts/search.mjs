@@ -52,7 +52,14 @@ function buildFilter(profile, options) {
   const titleRequire = options.require
     ? String(options.require).split(/[,，\s]+/).map((word) => word.trim()).filter(Boolean)
     : [];
-  return { titleBlock, companyBlock, titleRequire };
+  // 用户级岗位名排除（profile.excludeTitles 或 profile.jobFilter.excludeTitles）：
+  // 整词方向级排除，如「质检员」全为进厂岗（2026-12-03 用户决定）。
+  // 与 titleBlock（广告词黑名单）分开，便于随时增删而不动默认规则。
+  const excludeRaw = (Array.isArray(custom.excludeTitles) && custom.excludeTitles.length)
+    ? custom.excludeTitles
+    : (Array.isArray(profile && profile.excludeTitles) ? profile.excludeTitles : []);
+  const excludeTitles = excludeRaw.map(String).filter(Boolean);
+  return { titleBlock, companyBlock, titleRequire, excludeTitles };
 }
 
 // 返回空串表示放行；否则返回剔除原因（写进日志，便于用户核对是否误伤）。
@@ -65,6 +72,9 @@ function blockedReason(job, filter) {
   }
   for (const word of filter.companyBlock) {
     if (company.includes(word)) return `公司名含"${word}"`;
+  }
+  for (const word of filter.excludeTitles || []) {
+    if (title === word || title.includes(word)) return `用户排除岗位"${word}"`;
   }
   if (filter.titleRequire.length && !filter.titleRequire.some((word) => title.includes(word))) {
     return `岗位名不含必需词(${filter.titleRequire.join('/')})`;
