@@ -305,11 +305,11 @@ async function navigate(send, url, minLen, timeoutMs) {
 }
 
 function parseArgs(argv) {
-  const options = { keyword: '', city: '', limit: 10, pages: 1, port: 9222, noFilter: false, require: '' };
+  const options = { keyword: '', city: '', limit: 10, pages: 1, port: 9222, noFilter: false, require: '', experience: '' };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--city' || arg === '--limit' || arg === '--pages' || arg === '--port' || arg === '--require') {
+    if (arg === '--city' || arg === '--limit' || arg === '--pages' || arg === '--port' || arg === '--require' || arg === '--experience') {
       const value = argv[i + 1];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少参数值`);
       options[arg.slice(2)] = value;
@@ -345,6 +345,7 @@ function printUsage() {
   console.log('用法：node search.mjs "<关键词>" --city 长沙 --limit 10 --pages 1 [--require 质量,品质,QA,QC] [--no-filter] [--port 9222]');
   console.log('city 缺省时遍历 profile.cities（长沙/深圳/广州）；输出目录为 ~/.boss-apply/out/');
   console.log('默认剔除进厂/劳务岗（包吃住、日结、坐班长白班、人力资源/企业管理类公司等）；--require 追加"岗位名必须含"的词；--no-filter 关闭过滤。');
+  console.log('--experience 追加求职类型过滤（102=应届生，108=在校生，101=经验不限；可逗号分隔），用于只看校招/实习岗。');
 }
 
 async function main() {
@@ -393,7 +394,7 @@ async function main() {
       let security = false;
 
       for (let page = 1; page <= options.pages; page += 1) {
-        const url = `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(options.keyword)}&city=${cityCodes[city]}&page=${page}`;
+        const url = `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(options.keyword)}&city=${cityCodes[city]}&page=${page}${options.experience ? `&experience=${encodeURIComponent(options.experience)}` : ''}`;
         console.log(`\n[${city}] 打开列表第 ${page}/${options.pages} 页：${url}`);
         await navigate(send, url, 500, 30000);
         // BOSS 列表页是异步渲染：navigate 只保证正文出现，职位卡片可能还没渲染出来。
@@ -527,7 +528,7 @@ async function main() {
         console.log(`[${city}] 因安全校验中止，本次未写输出文件；已确认 ${confirmed.length} 条，请人工接管后重跑。`);
       } else {
         await mkdir(OUT_DIR, { recursive: true });
-        const outPath = path.join(OUT_DIR, `${city}-${safeKeyword(options.keyword)}.json`);
+        const outPath = path.join(OUT_DIR, `${city}-${safeKeyword(options.keyword)}${options.experience ? '-校招' : ''}.json`);
         await writeFile(outPath, `${JSON.stringify(confirmed, null, 2)}\n`, 'utf8');
         console.log(`[${city}] 输出路径：${outPath}`);
       }
